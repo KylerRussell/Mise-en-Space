@@ -138,14 +138,18 @@ class IdolColab:
     session through run_learned_recon.py --idol, and fetches the splat. A few minutes per call,
     most of it starting the VM and installing Idol. Needs a Hugging Face login on this machine
     whose account has accepted the terms of Idol's gated encoders (DINOv3, FLUX.2-dev).
+
+    Results are kept in `cache_dir` by image URL. `prefetch` runs many images on one VM (about a
+    minute each after the VM is up), so the imports that follow find their splats there at once.
     """
 
     def __init__(self, repo: Path | None = None, gpu: str = "L4,G4,A100,H100", num_gaussians: int = 262144,
-                 runner=None, http: httpx.Client | None = None):
+                 runner=None, http: httpx.Client | None = None, cache_dir: Path | None = None):
         self.repo = Path(repo) if repo else Path(__file__).resolve().parents[3]
         self.gpu, self.num_gaussians = gpu, num_gaussians
         self.http = http or httpx.Client(timeout=60, follow_redirects=True, headers={"User-Agent": "Mozilla/5.0"})
         self.run = runner or self._run
+        self.cache_dir = Path(cache_dir) if cache_dir else self.repo / "data" / "products" / "idol-cache"
 
     def _run(self, cmd: list[str], log: Path) -> int:
         import subprocess
@@ -153,38 +157,107 @@ class IdolColab:
         with open(log, "w") as fh:
             return subprocess.run(cmd, cwd=self.repo, stdout=fh, stderr=subprocess.STDOUT).returncode
 
+    @staticmethod
+    def key(image_url: str) -> str:
+        import hashlib
+
+        return hashlib.sha1(image_url.encode()).hexdigest()[:16]
+
+    def _fetch_image(self, image_url: str, dest_stem: Path) -> Path:
+        suf = Path(image_url.split("?")[0]).suffix.lower()
+        dest = dest_stem.with_suffix(suf if suf in (".jpg", ".jpeg", ".png", ".webp") else ".jpg")
+        if image_url.startswith(("http://", "https://")):
+            r = self.http.get(image_url)
+            r.raise_for_status()
+            data = r.content
+        else:
+            data = Path(image_url).read_bytes()
+        try:  # a cut-out with a drop shadow in its alpha: Idol would keep the shadow as part of the object
+            import io
+
+            from PIL import Image
+
+            im = Image.open(io.BytesIO(data))
+            if im.mode in ("RGBA", "LA", "P") and (im.mode != "P" or "transparency" in im.info):
+                flat = Image.new("RGB", im.size, (255, 255, 255))
+                flat.paste(im.convert("RGBA"), mask=im.convert("RGBA").getchannel(3))
+                dest = dest.with_suffix(".png")
+                flat.save(dest)
+                return dest
+        except Exception:  # not an image PIL reads: pass it on as it came
+            pass
+        dest.write_bytes(data)
+        return dest
+
+    def _launch(self, inp: Path, run_out: Path, log: Path) -> int:
+        import sys
+        import uuid
+
+        cmd = [sys.executable, str(self.repo / "scripts" / "colab" / "run_learned_recon.py"),
+               f"idol-{uuid.uuid4().hex[:6]}", "--idol", str(inp), "--gpu", self.gpu, "--out", str(run_out),
+               "--num-gaussians", str(self.num_gaussians)]
+        return self.run(cmd, log)
+
+    def _store(self, run_out: Path, stem: str, image_url: str) -> None:
+        import json
+        import shutil
+
+        d = self.cache_dir / self.key(image_url)
+        d.mkdir(parents=True, exist_ok=True)
+        for suffix in (".ply", "_camera.json", "_input.png"):
+            if (run_out / f"{stem}{suffix}").exists():
+                shutil.copy(run_out / f"{stem}{suffix}", d / f"product{suffix}")
+        (d / "source.json").write_text(json.dumps({"image_url": image_url}))
+
+    def prefetch(self, items: list[tuple[str, str]], work_dir: Path) -> dict[str, bool]:
+        """Run Idol once for many (image_url, image_type) pairs and cache each splat. Returns url -> cached."""
+        import json
+
+        work_dir = Path(work_dir)
+        inp = work_dir / "idol-in"
+        inp.mkdir(parents=True, exist_ok=True)
+        jobs, todo = [], {}
+        for url, image_type in items:
+            if (self.cache_dir / self.key(url) / "product.ply").exists() or url in todo:
+                continue
+            f = self._fetch_image(url, inp / self.key(url))
+            jobs.append({"name": f.name, "mode": image_type})
+            todo[url] = self.key(url)
+        if jobs:
+            (inp / "images.json").write_text(json.dumps(jobs))
+            run_out = work_dir / "idol-out"
+            self._launch(inp, run_out, work_dir / "idol.log")
+            for url, stem in todo.items():
+                if (run_out / f"{stem}.ply").exists():
+                    self._store(run_out, stem, url)
+        return {url: (self.cache_dir / self.key(url) / "product.ply").exists() for url, _ in items}
+
     def generate(self, image_url: str, out_dir: Path, image_type: Literal["real", "synthetic"] = "real",
                  mesh: bool = False) -> IdolResult:
         import json
-        import sys
-        import uuid
+        import shutil
 
         if mesh:
             raise IdolError("Idol on Colab makes splats only (Idol Max meshes are the hosted API)")
         out_dir = Path(out_dir)
-        inp = out_dir / "idol-in"
-        inp.mkdir(parents=True, exist_ok=True)
-        ext = Path(image_url.split("?")[0]).suffix.lower() if Path(image_url.split("?")[0]).suffix.lower() in (
-            ".jpg", ".jpeg", ".png", ".webp") else ".jpg"
-        name = f"product{ext}"
-        if image_url.startswith(("http://", "https://")):
-            r = self.http.get(image_url)
-            r.raise_for_status()
-            (inp / name).write_bytes(r.content)
-        else:
-            (inp / name).write_bytes(Path(image_url).read_bytes())
-        (inp / "images.json").write_text(json.dumps([{"name": name, "mode": image_type}]))
         run_out = out_dir / "idol-out"
-        cmd = [sys.executable, str(self.repo / "scripts" / "colab" / "run_learned_recon.py"),
-               f"idol-{uuid.uuid4().hex[:6]}", "--idol", str(inp), "--gpu", self.gpu, "--out", str(run_out),
-               "--num-gaussians", str(self.num_gaussians)]
-        code = self.run(cmd, out_dir / "idol.log")
-        ply_path = run_out / "product.ply"
-        if code != 0 or not ply_path.exists():
-            tail = (out_dir / "idol.log").read_text()[-600:] if (out_dir / "idol.log").exists() else ""
-            raise IdolError(f"Idol on Colab failed (exit {code}): {tail}")
+        cached = self.cache_dir / self.key(image_url)
+        if (cached / "product.ply").exists():  # made earlier, e.g. by prefetch
+            run_out.mkdir(parents=True, exist_ok=True)
+            for f in cached.iterdir():
+                shutil.copy(f, run_out / f.name)
+        else:
+            inp = out_dir / "idol-in"
+            inp.mkdir(parents=True, exist_ok=True)
+            f = self._fetch_image(image_url, inp / "product")
+            (inp / "images.json").write_text(json.dumps([{"name": f.name, "mode": image_type}]))
+            code = self._launch(inp, run_out, out_dir / "idol.log")
+            if code != 0 or not (run_out / "product.ply").exists():
+                tail = (out_dir / "idol.log").read_text()[-600:] if (out_dir / "idol.log").exists() else ""
+                raise IdolError(f"Idol on Colab failed (exit {code}): {tail}")
+            self._store(run_out, "product", image_url)
         dest = out_dir / "model.ply"
-        dest.write_bytes(ply_path.read_bytes())
+        dest.write_bytes((run_out / "product.ply").read_bytes())
         meta = json.loads((run_out / "meta.json").read_text()) if (run_out / "meta.json").exists() else {}
         cam = run_out / "product_camera.json"
         return IdolResult(kind="splat", path=dest, up_axis=IDOL_PLY_UP, raw=meta, up_certain=True,

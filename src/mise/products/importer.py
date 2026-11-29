@@ -88,6 +88,83 @@ def _points_from_result(res: IdolResult) -> tuple[np.ndarray, np.ndarray | None]
     return s.xyz[keep].astype(np.float64), a[keep]
 
 
+FLAT_CATEGORIES = {"rug", "carpet", "mat", "runner", "doormat"}
+
+
+def straight_on(R_canon: np.ndarray, camera_dir, max_yaw: float = 20.0, max_pitch: float = 15.0) -> bool:
+    """Whether the photo looks straight at the object's front (canonical front is +y, so the camera
+    looks along -y): then the model can only guess its depth."""
+    c = np.asarray(R_canon, float) @ np.asarray(camera_dir, float)
+    c = c / (np.linalg.norm(c) or 1.0)
+    h = float(np.hypot(c[0], c[1]))
+    if h < 1e-6:
+        return False
+    yaw = np.degrees(np.arctan2(abs(c[0]), -c[1]))
+    pitch = np.degrees(np.arctan2(abs(c[2]), h))
+    return bool(yaw < max_yaw and pitch < max_pitch)
+
+
+def depth_from_listing(listed, measured, accept: float, warn: float, fit: "scale_fit.ScaleFit"):
+    """A straight-on photo shows width and height but not depth: scale on those two, then set depth to
+    the listing's. Returns (fit, depth stretch) or the original fit and None if width/height disagree too."""
+    L, M = np.asarray(listed, float), np.asarray(measured, float)
+    rw, rh = L[0] / M[0], L[2] / M[2]
+    s = float(np.sqrt(rw * rh))
+    aniso = float(max(rw, rh) / min(rw, rh))
+    gate = scale_fit.gate_for(aniso, accept, warn)
+    if gate == "reject":
+        return fit, None
+    k = float(L[1] / (M[1] * s))
+    note = (f"straight-on photo: the model had to guess the depth ({M[1] * s:.2f} m); set to the listing's "
+            f"{L[1]:.2f} m")
+    fitted = (float(M[0] * s), float(L[1]), float(M[2] * s))
+    err = tuple(float((f - l) / l) for f, l in zip(fitted, L))
+    return scale_fit.ScaleFit(scale=s, ratios=(float(rw), float(L[1] / M[1]), float(rh)), anisotropy=aniso, gate=gate,
+                              fitted_dims=fitted, per_axis_error=err, notes=[note]), k
+
+
+def _get_bytes(url: str) -> bytes:
+    import httpx
+
+    r = httpx.get(url, timeout=30, follow_redirects=True, headers={"User-Agent": "Mozilla/5.0"})
+    r.raise_for_status()
+    return r.content
+
+
+def flat_splat_from_photo(image: bytes, listed: tuple[float, float, float], spacing: float = 0.01) -> "ply.Splat":
+    """A rug as one layer of Gaussians colored from its top-down product photo: the rug is cut from
+    the plain background, turned so its long side runs along the listed long side, and laid out at
+    the listed W x D, footprint centered, `listed` thickness, in the asset frame (z up, front +y)."""
+    import io
+
+    from PIL import Image
+
+    im = Image.open(io.BytesIO(image)).convert("RGB")
+    a = np.asarray(im, np.float32)
+    border = np.concatenate([a[0], a[-1], a[:, 0], a[:, -1]])
+    bg = np.median(border, axis=0)
+    mask = np.abs(a - bg).max(axis=2) > 18
+    if mask.mean() > 0.05:
+        ys, xs = np.nonzero(mask)
+        im = im.crop((int(np.percentile(xs, 0.5)), int(np.percentile(ys, 0.5)),
+                      int(np.percentile(xs, 99.5)) + 1, int(np.percentile(ys, 99.5)) + 1))
+    w, d, h = listed
+    if (im.height > im.width) != (d > w):
+        im = im.rotate(90, expand=True)
+    nx, ny = max(2, int(round(w / spacing))), max(2, int(round(d / spacing)))
+    rgb = np.asarray(im.resize((nx, ny), Image.LANCZOS), np.float32).reshape(-1, 3) / 255
+    gx = (np.arange(nx) + 0.5) * (w / nx) - w / 2
+    gy = d / 2 - (np.arange(ny) + 0.5) * (d / ny)  # image row 0 is the far (+y) edge
+    X, Y = np.meshgrid(gx, gy)
+    n = X.size
+    xyz = np.stack([X.ravel(), Y.ravel(), np.full(n, h / 2)], 1).astype(np.float32)
+    sx, sy = w / nx * 0.7, d / ny * 0.7
+    return ply.Splat(xyz=xyz, f_dc=((rgb - 0.5) / ply.SH_C0).astype(np.float32), f_rest=None,
+                     opacity=np.full(n, 4.6, np.float32),
+                     scale=np.log(np.tile([sx, sy, max(h / 2, 0.003)], (n, 1))).astype(np.float32),
+                     rot=np.tile([1.0, 0.0, 0.0, 0.0], (n, 1)).astype(np.float32))
+
+
 def run_import(req: ImportRequest, out_dir: Path, generator: Generator | None,
                listing: Listing | None = None, fetch_image=None) -> ImportResult:
     """Run Stage 4. `out_dir` is the scene's asset directory; files go in out_dir/<asset id>/."""
@@ -115,6 +192,23 @@ def run_import(req: ImportRequest, out_dir: Path, generator: Generator | None,
     images = req.image_urls or listing.images
     upright = upright_required(req.category, req.upright_only)
 
+    if req.category.strip().lower() in FLAT_CATEGORIES and images:
+        # A rug: its listing photo is a top-down picture of it already, and an image-to-3D model reads
+        # it as an upright panel. Lay the photo out flat at the listed size instead.
+        try:
+            data = fetch_image(images[0]) if fetch_image else _get_bytes(images[0])
+            path = adir / "asset.ply"
+            ply.write_ply(path, flat_splat_from_photo(data, listed))
+            product.image_url = images[0]
+            asset = LibraryAsset(
+                id=asset_id, name=name, category=req.category, asset=str(path.relative_to(out_dir.parent)),
+                asset_kind="splat", dims=Dims(w=listed[0], d=listed[1], h=listed[2]), source="product",
+                product=product, anisotropy=1.0, status="ready", upright_only=True,
+                warnings=warnings + ["made flat from the listing's top-down photo at the listed size"])
+            return ImportResult(asset=asset, attempts=[{"image": images[0], "flat": True}], listing=listing)
+        except Exception as e:  # fall through to the generator
+            attempts.append({"image": images[0], "flat": True, "error": str(e)})
+
     for img in images[: max(1, req.max_attempts)]:
         if generator is None:
             attempts.append({"image": img, "error": "no generator configured (set FAL_KEY)"})
@@ -133,6 +227,12 @@ def run_import(req: ImportRequest, out_dir: Path, generator: Generator | None,
                               camera_dir=np.array(req.camera_dir) if req.camera_dir else
                               (np.array(res.camera_dir) if getattr(res, "camera_dir", None) else None))
             fit = scale_fit.fit_scale(listed, o.dims, req.accept, req.warn, allow_tipping=not upright)
+            cam = req.camera_dir or getattr(res, "camera_dir", None)
+            depth_k = None
+            if fit.gate != "accept" and cam is not None and straight_on(o.R, cam):
+                alt, k = depth_from_listing(listed, o.dims, req.accept, req.warn, fit)
+                if k is not None and alt.anisotropy < fit.anisotropy:
+                    fit, depth_k = alt, k
         except Exception as e:  # keep going with the next image
             attempts.append({"image": img, "image_type": image_type, "error": str(e)})
             continue
@@ -147,6 +247,8 @@ def run_import(req: ImportRequest, out_dir: Path, generator: Generator | None,
         if res.kind == "splat":
             s = ply.read_ply(res.path)
             s = ply.transform(s, R=R, scale=fit.scale, drop_sh_rest=True)
+            if depth_k is not None:
+                s = ply.scale_axes(s, (1.0, depth_k, 1.0))
             c = s.xyz.astype(np.float64)
             lo, hi = np.percentile(c, 0.2, axis=0), np.percentile(c, 99.8, axis=0)
             shift = -np.array([(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, lo[2]])
@@ -160,12 +262,14 @@ def run_import(req: ImportRequest, out_dir: Path, generator: Generator | None,
             lo, hi = p2.min(axis=0), p2.max(axis=0)
             shift = -np.array([(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, lo[2]])
             M = np.eye(4)
-            M[:3, :3] = R * fit.scale
+            M[:3, :3] = np.diag([1.0, depth_k or 1.0, 1.0]) @ R * fit.scale
             M[:3, 3] = shift
             t_after = M.tolist()
             path = res.path.rename(adir / "asset.glb")
             kind = "mesh"
             dims_m = tuple((hi - lo).tolist())
+        if depth_k is not None:
+            warnings += fit.notes
         if fit.gate == "warn":
             warnings.append(f"size mismatch: anisotropy {fit.anisotropy:.2f} (accepted with warning)")
         if o.ambiguous:

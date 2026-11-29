@@ -186,11 +186,14 @@ def build_server(client: httpx.Client | None = None, backend: str | None = None)
                         "tip about the object's front axis in 90° steps (0, 90, 180, 270): 90 stands a wide, "
                         "low shelf on its end. Refused for upright_required objects"))] = None,
                     pitch: Annotated[float | None, Field(description="tip about the width axis in 90° steps")] = None,
-                    snap: Annotated[bool, Field(description="snap yaw to 15° and backs to nearby walls")] = True) -> dict:
-        """Set x, y, yaw (deg) and optionally tip it (roll/pitch). Keeps the object on its support.
-        Returns the new pose and violations this move caused."""
+                    snap: Annotated[bool, Field(description="snap yaw to 15° and backs to nearby walls")] = True,
+                    support: Annotated[str | None, Field(description=(
+                        "what it rests on: 'floor', another object's id (a lamp on a sideboard) or 'wall:<id>'; "
+                        "omit to keep it on what it stands on now"))] = None) -> dict:
+        """Set x, y, yaw (deg) and optionally tip it (roll/pitch). Keeps the object on its support unless
+        `support` names a new one. Returns the new pose and violations this move caused."""
         return call("POST", f"/api/scenes/{scene}/variants/{variant}/objects/{object_id}/move",
-                    json={"x": x, "y": y, "yaw": yaw, "roll": roll, "pitch": pitch, "snap": snap})
+                    json={"x": x, "y": y, "yaw": yaw, "roll": roll, "pitch": pitch, "snap": snap, "support": support})
 
     @mcp.tool()
     def place_relative(scene: Scene, variant: Variant, object_id: str,

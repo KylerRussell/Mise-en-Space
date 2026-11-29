@@ -381,6 +381,25 @@ retried, and can render splats from given cameras (`--render A.ply B.ply --camer
   dresser, the monitors), the kitchen counter skipped by eye. Run by hand this time (crops ->
   `run_learned_recon.py NAME --idol DIR` -> `adopt`); `scene.before-idol.json` is the scene before.
 
+## A real redesign brief (2026-11-29)
+
+From the owner's reference photo (moody mid-century: walnut, greige, camel leather), three layouts
+of `home-v4`: A moves the computer to the bedroom and puts dining by the window (recommended), B keeps
+the desk at the window (no room for dining or a lounge chair), C is A with paint and a new floor.
+What it took:
+- **Batch Idol**: `mise idol-prefetch URL...` runs one Colab job for many product pages (about 16 s each
+  after a ~3 min start); `IdolColab` keeps results by image URL, so imports then take seconds.
+- **Straight-on photos**: a front view can't show depth, and Idol guesses it (the table came out nearly
+  round, the sofa +54%). When Idol's predicted camera is straight-on and the fit isn't clean, the importer
+  scales on width and height and takes depth from the listing (`importer.straight_on`,
+  `depth_from_listing`, exact per-axis stretch `ply.scale_axes`).
+- **Rugs** are laid flat from their top-down listing photo (`importer.flat_splat_from_photo`): Idol reads
+  a top-down rug as an upright panel.
+- Cut-out product photos with a drop shadow in their alpha are flattened on white before Idol.
+- Things resting on a moved object keep their height on it (a scanned desk's box runs to the monitors).
+- The MCP `move_object` takes `support` (a plant off a dresser onto the floor).
+- Not modelled: track lights, blinds, the table lamp (its photo's cord made the model too wide).
+
 ## Next steps
 
 1. Stage 1 loose ends: the main room's 4.88 m span (-6%: the outline stops at the desk), the

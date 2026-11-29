@@ -364,6 +364,33 @@ def cmd_calibrate(args):
     print(json.dumps(out, indent=1))
 
 
+def cmd_idol_prefetch(args):
+    """Product pages (or image URLs) -> one Idol run on Colab for all their images, cached for import."""
+    import tempfile
+
+    from .products.idol import IdolColab
+    from .products.listing import fetch_listing
+
+    items = []
+    for u in args.urls:
+        if u.lower().split("?")[0].endswith((".jpg", ".jpeg", ".png", ".webp")):
+            items.append((u, args.image_type))
+            continue
+        try:
+            lst = fetch_listing(u)
+        except Exception as e:  # keep going: the rest still run
+            print(f"skip {u}: {e}")
+            continue
+        if not lst.images:
+            print(f"skip {u}: no product image on the page")
+            continue
+        items.append((lst.images[0], args.image_type))
+        print(f"{(lst.title or u)[:60]}: {lst.images[0]}")
+    g = IdolColab(gpu=args.gpu)
+    got = g.prefetch(items, Path(tempfile.mkdtemp(prefix="idol-batch-")))
+    print(f"{sum(got.values())} of {len(got)} cached in {g.cache_dir}")
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="mise", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--data", default=os.environ.get("MISE_DATA", "data/scenes"), help="scene store directory")
@@ -424,6 +451,9 @@ def main(argv=None):
     a.add_argument("--id", default="room"); a.add_argument("--name", default="Scanned room"); a.set_defaults(fn=cmd_package)
     a = sub.add_parser("import-product"); a.add_argument("scene"); a.add_argument("url"); a.add_argument("--category", default="furniture")
     a.add_argument("--dims"); a.add_argument("--mesh", action="store_true"); a.set_defaults(fn=cmd_import)
+    a = sub.add_parser("idol-prefetch", help="run Idol once on Colab for many product pages; imports then use the cache")
+    a.add_argument("urls", nargs="+"); a.add_argument("--image-type", default="synthetic", choices=["real", "synthetic"])
+    a.add_argument("--gpu", default="A100,L4,G4,H100"); a.set_defaults(fn=cmd_idol_prefetch)
     a = sub.add_parser("stage-commands"); a.add_argument("capture"); a.add_argument("--source", default="video", choices=["video", "images", "record3d", "polycam"]); a.set_defaults(fn=cmd_stage_commands)
 
     a = sub.add_parser("scan"); a.add_argument("video"); a.add_argument("--scene", required=True); a.add_argument("--name", default="Scanned home")

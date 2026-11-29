@@ -334,7 +334,8 @@ class SceneStore:
             dep.pose.x = new.pose.x + c * rx - s * ry
             dep.pose.y = new.pose.y + s * rx + c * ry
             dep.pose.yaw += dyaw
-            dep.pose.z = new.pose.z + new.extent().h
+            dep.pose.z = new.pose.z + (dep.pose.z - old_pose.z)  # keep its height on the support (a scanned desk's box
+            # runs up to the monitors' tops, so its height isn't where things rest)
             st = self._get_state(scene, variant, dep.id)
             if variant == MAIN:
                 self._set_state(scene, MAIN, dep.id, {"object": dep.model_dump()})

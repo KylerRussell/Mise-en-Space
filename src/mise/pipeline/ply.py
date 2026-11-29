@@ -239,3 +239,66 @@ def gaussian_extent(s: Splat, sigmas: float = 2.0) -> np.ndarray:
     if s.scale is None:
         return np.zeros(len(s))
     return sigmas * np.exp(s.scale.max(axis=1))
+
+
+def _quats_to_rotmats(q: np.ndarray) -> np.ndarray:
+    q = q / np.linalg.norm(q, axis=1, keepdims=True)
+    w, x, y, z = q.T
+    return np.stack([
+        np.stack([1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)], -1),
+        np.stack([2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)], -1),
+        np.stack([2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)], -1),
+    ], 1)
+
+
+def _rotmats_to_quats(R: np.ndarray) -> np.ndarray:
+    """Batched, numerically safe (Shepperd): the largest of the four candidates picks the formula."""
+    m = R
+    t = np.stack([m[:, 0, 0] + m[:, 1, 1] + m[:, 2, 2], m[:, 0, 0], m[:, 1, 1], m[:, 2, 2]], 1)
+    k = np.argmax(t, 1)
+    q = np.empty((len(R), 4))
+    for case in range(4):
+        i = k == case
+        if not i.any():
+            continue
+        a = m[i]
+        if case == 0:
+            s = np.sqrt(1 + a[:, 0, 0] + a[:, 1, 1] + a[:, 2, 2]) * 2
+            q[i] = np.stack([0.25 * s, (a[:, 2, 1] - a[:, 1, 2]) / s, (a[:, 0, 2] - a[:, 2, 0]) / s,
+                             (a[:, 1, 0] - a[:, 0, 1]) / s], 1)
+        elif case == 1:
+            s = np.sqrt(1 + a[:, 0, 0] - a[:, 1, 1] - a[:, 2, 2]) * 2
+            q[i] = np.stack([(a[:, 2, 1] - a[:, 1, 2]) / s, 0.25 * s, (a[:, 0, 1] + a[:, 1, 0]) / s,
+                             (a[:, 0, 2] + a[:, 2, 0]) / s], 1)
+        elif case == 2:
+            s = np.sqrt(1 + a[:, 1, 1] - a[:, 0, 0] - a[:, 2, 2]) * 2
+            q[i] = np.stack([(a[:, 0, 2] - a[:, 2, 0]) / s, (a[:, 0, 1] + a[:, 1, 0]) / s, 0.25 * s,
+                             (a[:, 1, 2] + a[:, 2, 1]) / s], 1)
+        else:
+            s = np.sqrt(1 + a[:, 2, 2] - a[:, 0, 0] - a[:, 1, 1]) * 2
+            q[i] = np.stack([(a[:, 1, 0] - a[:, 0, 1]) / s, (a[:, 0, 2] + a[:, 2, 0]) / s,
+                             (a[:, 1, 2] + a[:, 2, 1]) / s, 0.25 * s], 1)
+    return q / np.linalg.norm(q, axis=1, keepdims=True)
+
+
+def scale_axes(s: Splat, k: tuple[float, float, float]) -> Splat:
+    """Stretch a splat by different factors along x, y, z, exactly: positions scale, and each Gaussian's
+    covariance R S^2 R^T becomes D R S^2 R^T D (re-split into a rotation and three scales)."""
+    D = np.asarray(k, dtype=np.float64)
+    out = Splat(xyz=(s.xyz.astype(np.float64) * D).astype(np.float32),
+                f_dc=None if s.f_dc is None else s.f_dc.copy(),
+                f_rest=None if s.f_rest is None else np.zeros_like(s.f_rest),
+                opacity=None if s.opacity is None else s.opacity.copy(),
+                scale=None if s.scale is None else s.scale.copy(), rot=None if s.rot is None else s.rot.copy(),
+                extra={kk: v.copy() for kk, v in s.extra.items()})
+    if s.scale is None:
+        return out
+    R = _quats_to_rotmats(s.rot.astype(np.float64)) if s.rot is not None else np.tile(np.eye(3), (len(s), 1, 1))
+    S2 = np.exp(2 * s.scale.astype(np.float64))
+    cov = np.einsum("nij,nj,nkj->nik", R, S2, R) * D[None, :, None] * D[None, None, :]
+    vals, vecs = np.linalg.eigh(cov)
+    det = np.linalg.det(vecs)
+    vecs[det < 0, :, 0] *= -1  # a proper rotation
+    out.scale = (0.5 * np.log(np.maximum(vals, 1e-20))).astype(np.float32)
+    out.rot = _rotmats_to_quats(vecs).astype(np.float32)
+    return out
