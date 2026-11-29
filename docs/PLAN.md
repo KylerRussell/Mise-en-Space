@@ -2,6 +2,11 @@
 
 Nov 24, 2026 · @Kyler
 
+> **Since this plan:** Stage 1 became one coached walkthrough video, with no markers or LiDAR. A
+> learned model solves the cameras on Colab, and one object of known size sets the scale. The GPU
+> work runs on Colab, Idol runs on our own Colab VMs rather than a hosted API, and a layout also
+> carries finishes. Where this plan and [HANDOFF.md](HANDOFF.md) differ, HANDOFF.md is current.
+
 ## Overview and goals
 
 The system turns a phone scan into a to-scale 3D model of a room: an empty base room plus separate objects that you or an AI agent can move, remove and add to. Every added object is sized from its listed product dimensions and linked to where it can be bought.

@@ -1,7 +1,7 @@
 """Stage 1 on a CPU: video -> sharp frames -> capture report -> camera poses (pycolmap).
 
 This is the no-GPU path for checking a capture before spending GPU time on it.
-Splat training (Splatfacto) still needs CUDA; see external.py.
+Splat training needs a GPU: it runs on Colab (pipeline/splat_flow.py).
 
 Needs the `poses` extra: pip install -e '.[poses]'  (pycolmap, opencv-python-headless)
 """
@@ -104,7 +104,7 @@ def capture_report(info: dict, frames_dir: Path, kept: list[dict], blur_rel: flo
                         landscape=info["width"] >= info["height"], frames=len(kept),
                         blurry_frames=int((sharp < thr).sum()), blur_threshold=thr)
     # motion between consecutive kept frames (phase correlation on small grayscale)
-    prev, speeds, bright = None, [], []
+    prev, prev_t, speeds, bright = None, 0.0, [], []
     for k in kept:
         g = cv2.imread(str(frames_dir / k["name"]), cv2.IMREAD_GRAYSCALE)
         g = cv2.resize(g, (480, int(480 * g.shape[0] / g.shape[1]))).astype(np.float32)

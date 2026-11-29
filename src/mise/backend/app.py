@@ -587,7 +587,7 @@ def create_app(data_dir: Path | None = None, generator=None, listing_fetcher=Non
     @app.post("/api/scenes/{scene_id}/library/upload")
     def upload(scene_id: str, body: UploadBody, x_actor: str | None = Header(None)):
         """An uploaded photo plus typed dimensions: placed as a sized box until generated."""
-        s = scene_or_404(scene_id)
+        scene_or_404(scene_id)
         a = LibraryAsset(id=f"upl_{uuid.uuid4().hex[:8]}", name=body.name, category=body.category, asset_kind="box",
                          dims=Dims(w=body.w, d=body.d, h=body.h), source="upload", status="fallback_box",
                          upright_only=body.upright_only,

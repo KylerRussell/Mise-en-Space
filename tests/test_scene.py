@@ -5,7 +5,7 @@ import pytest
 
 from mise.scene import geometry as g
 from mise.scene import placement
-from mise.scene.checks import check_layout, check_objects
+from mise.scene.checks import check_layout
 from mise.scene.models import MAIN, Dims, Pose, SceneObject
 from mise.scene.store import PermissionError_
 

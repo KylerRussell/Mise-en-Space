@@ -400,6 +400,21 @@ What it took:
 - The MCP `move_object` takes `support` (a plant off a dresser onto the floor).
 - Not modelled: track lights, blinds, the table lamp (its photo's cord made the model too wide).
 
+## Photo-like pictures of a layout, and a cleanup (2026-11-29)
+
+- **GPU renders from chosen cameras.** `mise scene-splat` writes a layout as one splat (crop it to the
+  room to keep the upload small). `run_learned_recon.py NAME --render ... --cameras cameras.json`
+  then renders it on Colab: the views need no photo, and `--depth` also saves each splat's image and
+  depth. These look like the editor and are faithful to the layout.
+- **Photo finish** (`photo_finish.py`, `--finish DIR`): Qwen-Image-Edit-2509, Apache 2.0 and ungated,
+  about 50 s an image on a G4. It needs a 70+ GB GPU; a 40 GB A100 ran out of memory even with model
+  offload. A prompt that listed the whole room made it add furniture that was out of view, so each
+  prompt names only what that camera sees. Two seeds per view: one sometimes bleaches walnut pale.
+  The view across a dining table toward the sofa still gained a second armchair. The results are an
+  impression, shown beside the faithful renders.
+- **Removed:** the marker path (ArUco detection, marker sheets, `scale-report`) and the Nerfstudio
+  command printer (`stage-commands`). Scale comes from an object of known size in the video.
+
 ## Next steps
 
 1. Stage 1 loose ends: the main room's 4.88 m span (-6%: the outline stops at the desk), the

@@ -101,7 +101,6 @@ def test_import_asks_when_dimensions_missing(tmp_path):
 
 
 def test_idol_on_colab_runs_the_launcher_and_returns_the_splat(tmp_path):
-    import json
 
     from mise.products.idol import IdolColab
 
@@ -173,7 +172,6 @@ def test_idol_object_is_placed_upright_headed_and_scaled(tmp_path):
 
 
 def test_idol_prefetch_runs_once_and_imports_hit_the_cache(tmp_path):
-    import json
 
     from mise.products.idol import IdolColab
 
@@ -238,7 +236,6 @@ def test_rug_is_laid_flat_from_its_photo(tmp_path):
 def test_straight_on_photo_takes_depth_from_the_listing(tmp_path):
     """Width and height agree with the listing, depth is the model's guess (+50%): a straight-on photo
     is accepted with the listed depth; the same model seen from an angle is rejected."""
-    import json
 
     import numpy as np
 

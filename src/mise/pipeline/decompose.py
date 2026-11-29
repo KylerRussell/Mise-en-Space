@@ -1,8 +1,8 @@
 """Stage 2 steps 4-6: split a labeled room splat, fill the floor, package objects.
 
-Segmentation itself (a per-Gaussian instance id) comes from Gaussian
-Grouping or InstaScene, and object completion from SAM 3D; see
-external.py for those commands. This module takes their output and
+Segmentation itself (a per-Gaussian instance id) comes from elsewhere:
+`segment_frames.py` on Colab for a learned scan, or a tool such as
+Gaussian Grouping for a splat made outside mise. This module takes it and
 produces `room_empty.ply`, `objects/<id>.ply`, `layout.json` and a
 `scene.json` the backend can load.
 """

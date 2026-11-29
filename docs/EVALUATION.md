@@ -5,7 +5,7 @@ Thresholds live in `src/mise/eval/hypotheses.py` (`THRESHOLDS`). Fix them in a c
 
 | ID | How to run it | Helper |
 | --- | --- | --- |
-| H1 Scale | Same room, solved twice: COLMAP + markers, and LiDAR poses. `mise scale-report` for each, with the same 3 tape distances (length, width, one doorway) that calibration never sees. | `h1(scale_report)` |
+| H1 Scale | The walkthrough scaled from one object of known size (`--box`), scored against the floor plan's room lengths and widths and a few tape distances that calibration never sees (`python -m mise.eval.floorplan`). Report the worst error as a fraction. | `h1({"max_abs_error": e})` |
 | H2 Empty room | Furnished scan plus a clean-plate scan in one session. Render held-out views of (a) learned inpainting and (b) `decompose.fill_floor_plane`, then score masked LPIPS inside the dilated removal mask against the clean plate. | `masked_lpips`, `h2` |
 | H3 Object backs | 3 objects completed from the room scan vs the same objects scanned alone all the way around. Align them first (ICP), then compute Chamfer as a fraction of the diagonal. | `chamfer`, `h3` |
 | H4 Product scale | 20 products, including 3 you own and have measured with a tape. Record each import's anisotropy. | `h4` |
