@@ -92,19 +92,24 @@ def main(argv=None) -> None:
     ap.add_argument("--segment", action="store_true", help="label the frames' pixels instead (segment_frames.py)")
     ap.add_argument("--idol", type=Path, help="product images to 3D splats instead (idol_run.py): a folder with "
                     "images.json ([{name, mode}]) and the images; sends this machine's Hugging Face token")
+    ap.add_argument("--finish", type=Path, help="renders to photo-like images instead (photo_finish.py): a folder "
+                    "with images.json ([{name, prompt}]) and the images")
     ap.add_argument("--labels", type=Path, help="with --splat: segment_frames.py output, to label every Gaussian")
     ap.add_argument("--scene-from", type=Path, help="with --splat: a scan's result.json; train in that scene's frame")
     a, extra = ap.parse_known_args(argv)  # anything else goes to the remote script (--chunk, --steps, ...)
     session = f"mise-{a.name}"
-    kind = "idol" if a.idol else "renders" if a.render else "splats" if a.splat else "semantic" if a.segment else "learned"
+    kind = "finish" if a.finish else "idol" if a.idol else "renders" if a.render else "splats" if a.splat else "semantic" if a.segment else "learned"
     out = a.out or Path("data/scans") / kind / a.name
     script = {"splats": "splat_train.py", "semantic": "segment_frames.py", "learned": "learned_recon.py",
-              "renders": "render_splat.py", "idol": "idol_run.py"}[kind]
+              "renders": "render_splat.py", "idol": "idol_run.py",
+              "finish": "photo_finish.py"}[kind]
     if a.render:  # the frames to look from
         cams = json.loads(a.cameras.read_text())
         names = a.names or [cams[i]["name"] for i in [round(k * (len(cams) - 1) / 7) for k in range(8)]]
         a.names = names
 
+    if a.finish:
+        a.idol = a.finish  # packed the same way: images.json, the images (no hints), the token
     if a.idol:  # no frames: the product images, and the token for Idol's gated encoders
         a.frames = a.idol
         kept = []
@@ -121,7 +126,8 @@ def main(argv=None) -> None:
     pack = tmp / "in.tgz"
     with tarfile.open(pack, "w:gz") as tar:
         for k in sel:
-            tar.add(a.frames / "frames" / k["name"], f"in/frames/{k['name']}")
+            if (a.frames / "frames" / k["name"]).exists():  # a render's made-up views have no photo
+                tar.add(a.frames / "frames" / k["name"], f"in/frames/{k['name']}")
         if a.idol:
             for j in json.loads((a.idol / "images.json").read_text()):
                 tar.add(a.idol / j["name"], f"in/images/{j['name']}")
@@ -152,7 +158,7 @@ def main(argv=None) -> None:
             tar.add(a.cameras, "in/cameras.json")
 
     if a.idol:
-        args = ["--images", "/content/in/images", "--out", "/content/out", *extra]
+        args = ["--images", "/content/in/images", "--out", "/content/out", *extra]  # idol_run.py or photo_finish.py
     elif a.render:
         args = ["--splats", *[f"/content/in/splat_{k}.ply" for k in range(len(a.render))], "--cameras",
                 "/content/in/cameras.json", "--frames", "/content/in/frames", "--out", "/content/out",
@@ -264,7 +270,7 @@ print("@@EXIT@@", open("/content/exit_code").read().strip() if os.path.exists("/
             log, _, tail = text.rpartition("@@EXIT@@")
             lines = log.rstrip("\n").splitlines()
             for line in lines[seen:]:
-                if not line.startswith(("  ", "Downloading", "Fetching")) or "[recon]" in line or "[splat]" in line or "[seg]" in line or "[render]" in line or "[idol]" in line or 'File "' in line:
+                if not line.startswith(("  ", "Downloading", "Fetching")) or "[recon]" in line or "[splat]" in line or "[seg]" in line or "[render]" in line or "[idol]" in line or "[finish]" in line or 'File "' in line:
                     print("  " + line[-300:], flush=True)
             seen = len(lines)
             code = int(tail.strip()) if tail.strip() else None

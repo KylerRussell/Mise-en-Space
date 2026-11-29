@@ -41,6 +41,7 @@ def main(argv=None) -> None:
     ap.add_argument("--names", nargs="*", help="frames to render (default: 8 spread over the cameras)")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--width", type=int, default=640)
+    ap.add_argument("--depth", action="store_true", help="also save each splat's depth (mm, 16-bit PNG) and its own image")
     a = ap.parse_args(argv)
     t0 = time.time()
     import splat_train  # same folder on the VM: its gsplat install
@@ -76,11 +77,18 @@ def main(argv=None) -> None:
         tiles = []
         if a.frames and (a.frames / name).exists():
             tiles.append(np.asarray(Image.open(a.frames / name).convert("RGB").resize((w, h))))
-        for means, quats, scales, opac, sh, deg in splats:
+        for j, (means, quats, scales, opac, sh, deg) in enumerate(splats):
             with torch.no_grad():
                 out, _, _ = rasterization(means, quats, scales, opac, sh, V, K[None], w, h, sh_degree=deg,
-                                          near_plane=0.01, far_plane=100.0)
-            tiles.append((out[0].clamp(0, 1).cpu().numpy() * 255).astype(np.uint8))
+                                          near_plane=0.01, far_plane=100.0,
+                                          render_mode="RGB+ED" if a.depth else "RGB")
+            rgb = (out[0, ..., :3].clamp(0, 1).cpu().numpy() * 255).astype(np.uint8)
+            tiles.append(rgb)
+            if a.depth:
+                stem = f"{name[:-4]}_{a.splats[j].stem}"
+                Image.fromarray(rgb).save(a.out / f"{stem}.png")
+                d = (out[0, ..., 3].clamp(0, 65.0).cpu().numpy() * 1000).astype(np.uint16)
+                Image.fromarray(d).save(a.out / f"{stem}_depth.png")
         Image.fromarray(np.concatenate(tiles, 1)).save(a.out / f"{name[:-4]}.jpg", quality=88)
     (a.out / "meta.json").write_text(json.dumps({"frames": names, "splats": [p.name for p in a.splats],
                                                  "seconds": round(time.time() - t0, 1)}))
