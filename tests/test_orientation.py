@@ -54,7 +54,7 @@ def test_tipped_shelf_footprint_and_height_drive_checks(scene):
 def test_store_tips_and_refuses_upright_only(store):
     st = store
     st.add_object(S, MAIN, cube_shelf(x=3.5, y=3.4, yaw=180), snap=False)
-    r = st.move(S, MAIN, "shelf_1", roll=90, snap=True)
+    st.move(S, MAIN, "shelf_1", roll=90, snap=True)
     s = st.load(S)
     shelf = s.find(MAIN, "shelf_1")
     assert shelf.pose.roll == 90 and math.isclose(shelf.pose.y, 3.6 - 0.39 / 2)  # still snapped flush to the wall

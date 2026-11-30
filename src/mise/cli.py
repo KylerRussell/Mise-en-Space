@@ -5,11 +5,9 @@
   mise mcp [--http]                 run the MCP server
   mise check SCENE [--variant V]    print layout violations
   mise render SCENE out.png [--view plan|eye]
-  mise scale-report ...             Stage 1: marker scale + held-out errors
-  mise normalize in.ply out.ply     Stage 1: metric, z up, floor at 0, walls on axes
-  mise package ...                  Stage 2: split labeled splat into room + objects + scene.json
+  mise normalize in.ply out.ply     a splat made elsewhere: metric, z up, floor at 0, walls on axes
+  mise package ...                  a labelled splat made elsewhere -> room + objects + scene.json
   mise import-product SCENE URL     Stage 4: product page -> sized library asset
-  mise stage-commands CAPTURE_DIR   print the Nerfstudio commands for a capture
   mise scan VIDEO --scene ID        walkthrough video -> base layout (rooms, doors, built-ins, finishes)
             [--poses DIR]           ... with cameras solved elsewhere (scripts/colab/run_learned_recon.py)
   mise learned-scan VIDEO --scene ID  video -> scene with a learned model on Colab (rough pass, room windows, chain)
@@ -74,38 +72,10 @@ def cmd_render(args):
     print(json.dumps(labels))
 
 
-def cmd_scale_report(args):
-    """Inputs: COLMAP text model, detections JSON (from `mise detect-markers`) and held-out JSON:
-    [{"name": "room length", "a": [x,y,z], "b": [x,y,z], "tape_m": 4.212}, ...]"""
-    import numpy as np
-
-    from .pipeline import scale
-    held = [scale.HeldOut(**h) for h in json.loads(Path(args.held_out).read_text())] if args.held_out else []
-    markers = []
-    if args.colmap and args.detections:
-        cams = scale.read_colmap_text(args.colmap)
-        det = {f: {int(k): np.array(v) for k, v in d.items()} for f, d in json.loads(Path(args.detections).read_text()).items()}
-        markers = scale.marker_scales(cams, det, args.side_mm / 1000)
-    rep = scale.build_report(markers, held, scale_override=args.scale, source="markers" if markers else "override")
-    rep.write(args.out)
-    print(json.dumps({"scale": rep.scale, "spread_rel": rep.spread_rel, "verdict": rep.verdict, "held_out": rep.held_out}, indent=2))
-
-
-def cmd_detect_markers(args):
-    from .pipeline.markers import detect_markers
-    imgs = sorted(Path(args.images).glob("*.[jp][pn]g"))
-    det = detect_markers(imgs, args.dictionary)
-    Path(args.out).write_text(json.dumps({f: {k: v.tolist() for k, v in d.items()} for f, d in det.items()}))
-    print(f"markers found in {len(det)} of {len(imgs)} frames")
-
-
 def cmd_normalize(args):
     from .pipeline import normalize, ply
     s = ply.read_ply(args.input)
-    scale = args.scale
-    if args.scale_report:
-        scale = json.loads(Path(args.scale_report).read_text())["scale"]
-    out, res = normalize.normalize(s, scale=scale, up_hint=tuple(args.up))
+    out, res = normalize.normalize(s, scale=args.scale, up_hint=tuple(args.up))
     ply.write_ply(args.output, out)
     print(json.dumps({"scale": res.scale, "floor_inliers": res.floor.inliers, "yaw_deg": res.yaw_deg, "matrix": res.matrix()}, indent=2))
 
@@ -149,15 +119,6 @@ def cmd_import(args):
         sys.exit(2)
     st.add_library_asset(args.scene, res.asset, actor="user")
     print(res.asset.model_dump_json(indent=2))
-
-
-def cmd_stage_commands(args):
-    from .pipeline import external
-    cap = Path(args.capture)
-    external.run(external.ns_process(cap, args.source))
-    external.run(external.ns_train_splatfacto(cap))
-    external.run(external.ns_export(cap / "outputs" / "<run>" / "config.yml", cap))
-    print(external.NOTES)
 
 
 def cmd_scan(args):
@@ -364,6 +325,33 @@ def cmd_calibrate(args):
     print(json.dumps(out, indent=1))
 
 
+def cmd_idol_prefetch(args):
+    """Product pages (or image URLs) -> one Idol run on Colab for all their images, cached for import."""
+    import tempfile
+
+    from .products.idol import IdolColab
+    from .products.listing import fetch_listing
+
+    items = []
+    for u in args.urls:
+        if u.lower().split("?")[0].endswith((".jpg", ".jpeg", ".png", ".webp")):
+            items.append((u, args.image_type))
+            continue
+        try:
+            lst = fetch_listing(u)
+        except Exception as e:  # keep going: the rest still run
+            print(f"skip {u}: {e}")
+            continue
+        if not lst.images:
+            print(f"skip {u}: no product image on the page")
+            continue
+        items.append((lst.images[0], args.image_type))
+        print(f"{(lst.title or u)[:60]}: {lst.images[0]}")
+    g = IdolColab(gpu=args.gpu)
+    got = g.prefetch(items, Path(tempfile.mkdtemp(prefix="idol-batch-")))
+    print(f"{sum(got.values())} of {len(got)} cached in {g.cache_dir}")
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="mise", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--data", default=os.environ.get("MISE_DATA", "data/scenes"), help="scene store directory")
@@ -376,12 +364,8 @@ def main(argv=None):
     a = sub.add_parser("render"); a.add_argument("scene"); a.add_argument("out"); a.add_argument("--variant", default="main")
     a.add_argument("--view", default="plan", choices=["plan", "eye", "object"]); a.add_argument("--object"); a.set_defaults(fn=cmd_render)
 
-    a = sub.add_parser("detect-markers"); a.add_argument("images"); a.add_argument("out"); a.add_argument("--dictionary", default="DICT_4X4_50"); a.set_defaults(fn=cmd_detect_markers)
-    a = sub.add_parser("scale-report"); a.add_argument("--colmap"); a.add_argument("--detections"); a.add_argument("--side-mm", type=float, default=150.0)
-    a.add_argument("--held-out"); a.add_argument("--scale", type=float, help="skip markers (e.g. 1.0 for metric LiDAR/ARKit poses)")
-    a.add_argument("--out", default="scale_report.json"); a.set_defaults(fn=cmd_scale_report)
     a = sub.add_parser("normalize"); a.add_argument("input"); a.add_argument("output"); a.add_argument("--scale", type=float, default=1.0)
-    a.add_argument("--scale-report"); a.add_argument("--up", type=float, nargs=3, default=[0, 0, 1], help="rough up direction in the input frame"); a.set_defaults(fn=cmd_normalize)
+    a.add_argument("--up", type=float, nargs=3, default=[0, 0, 1], help="rough up direction in the input frame"); a.set_defaults(fn=cmd_normalize)
     a = sub.add_parser("splat-attach", help="make a trained splat (in the scene's frame) the scene's room splat")
     a.add_argument("scene"); a.add_argument("splat"); a.add_argument("--name", help="file name in the scene's splats/")
     a.set_defaults(fn=cmd_splat_attach)
@@ -424,10 +408,12 @@ def main(argv=None):
     a.add_argument("--id", default="room"); a.add_argument("--name", default="Scanned room"); a.set_defaults(fn=cmd_package)
     a = sub.add_parser("import-product"); a.add_argument("scene"); a.add_argument("url"); a.add_argument("--category", default="furniture")
     a.add_argument("--dims"); a.add_argument("--mesh", action="store_true"); a.set_defaults(fn=cmd_import)
-    a = sub.add_parser("stage-commands"); a.add_argument("capture"); a.add_argument("--source", default="video", choices=["video", "images", "record3d", "polycam"]); a.set_defaults(fn=cmd_stage_commands)
+    a = sub.add_parser("idol-prefetch", help="run Idol once on Colab for many product pages; imports then use the cache")
+    a.add_argument("urls", nargs="+"); a.add_argument("--image-type", default="synthetic", choices=["real", "synthetic"])
+    a.add_argument("--gpu", default="A100,L4,G4,H100"); a.set_defaults(fn=cmd_idol_prefetch)
 
     a = sub.add_parser("scan"); a.add_argument("video"); a.add_argument("--scene", required=True); a.add_argument("--name", default="Scanned home")
-    a.add_argument("--fps", type=float, default=3.0); a.add_argument("--scale", type=float, help="known scale (markers/LiDAR); default: from camera height")
+    a.add_argument("--fps", type=float, default=3.0); a.add_argument("--scale", type=float, help="known scale (e.g. 1.0 for LiDAR poses); default: from camera height")
     a.add_argument("--t0", type=float); a.add_argument("--t1", type=float); a.add_argument("--work", help="work folder (default: next to the scene store)")
     a.add_argument("--resume", action="store_true", help="reuse the frames and camera solve from the last run in the work folder")
     a.add_argument("--poses", help="use this camera solve instead of solving: a folder from scripts/colab/learned_recon.py "

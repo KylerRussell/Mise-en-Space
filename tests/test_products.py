@@ -1,3 +1,4 @@
+from pathlib import Path
 import json
 
 import numpy as np
@@ -100,7 +101,6 @@ def test_import_asks_when_dimensions_missing(tmp_path):
 
 
 def test_idol_on_colab_runs_the_launcher_and_returns_the_splat(tmp_path):
-    import json
 
     from mise.products.idol import IdolColab
 
@@ -122,6 +122,148 @@ def test_idol_on_colab_runs_the_launcher_and_returns_the_splat(tmp_path):
         return 0 if inp else 1
 
     res = IdolColab(repo=tmp_path, runner=runner).generate(str(img), tmp_path / "gen", image_type="synthetic")
-    assert res.kind == "splat" and res.path.exists() and res.up_axis is None
+    assert res.kind == "splat" and res.path.exists() and res.up_axis == (0.0, -1.0, 0.0) and res.up_certain
     assert seen["jobs"] == [{"name": "product.jpg", "mode": "synthetic"}]
     assert "--num-gaussians" in seen["cmd"] and seen["cmd"][2].startswith("idol-")
+
+
+def test_idol_camera_is_turned_into_the_saved_frame():
+    import math
+
+    from mise.products.idol import idol_camera_dir
+
+    # camera straight in front along Idol's +y (yaw 0), level: it looks along -y in Idol's z-up frame,
+    # which save_ply writes as +z... toward the object = -(0, 0, 1) in the y-up file
+    d = idol_camera_dir({"yaw": 0.0, "pitch": 0.0})
+    assert all(math.isclose(a, b, abs_tol=1e-9) for a, b in zip(d, (0.0, 0.0, -1.0)))
+    d = idol_camera_dir({"yaw": math.pi / 2, "pitch": 0.0})  # from +x
+    assert all(math.isclose(a, b, abs_tol=1e-9) for a, b in zip(d, (-1.0, 0.0, 0.0)))
+
+
+def test_idol_object_is_placed_upright_headed_and_scaled(tmp_path):
+    """A box-shaped Idol splat (saved the way Idol saves: up = -y) lands in the scanned box's frame:
+    base on the floor, width along +x, scaled to the scanned size."""
+    import math
+
+    import numpy as np
+
+    from mise.pipeline import object_views as ov
+    from mise.pipeline import ply
+    from mise.scene.models import Dims, Pose, SceneObject
+
+    rng = np.random.default_rng(0)
+    # Idol's own frame (z up): 2 wide (x), 1 deep (y), 0.5 high, sitting on z = 0
+    P = rng.uniform([-1, -0.5, 0], [1, 0.5, 0.5], (4000, 3))
+    saved = np.stack([P[:, 0], -P[:, 2], P[:, 1]], 1)  # Idol's save_ply
+    n = len(saved)
+    s = ply.Splat(xyz=saved.astype(np.float32), f_dc=np.zeros((n, 3), np.float32), f_rest=None,
+                  opacity=np.full(n, 5.0, np.float32), scale=np.full((n, 3), -5.0, np.float32),
+                  rot=np.tile([1.0, 0, 0, 0], (n, 1)).astype(np.float32))
+    ply.write_ply(tmp_path / "o.ply", s)
+    o = SceneObject(id="scan_sofa_1", name="Sofa", dims=Dims(w=1.0, d=0.5, h=0.25), pose=Pose(x=3, y=2, z=0, yaw=30))
+    # the camera saw it from Idol's +y side (yaw 0); in the room that side faces the object's local +y
+    a = math.radians(30 + 90)
+    view = ov.View(o.id, "f.jpg", (0, 0, 10, 10), 1.0, 1.0, (-math.cos(a), -math.sin(a), 0.0))
+    out, fit = ov.place(o, view, tmp_path / "o.ply", {"yaw": 0.0, "pitch": 0.0})
+    lo, hi = np.percentile(out.xyz, 1, 0), np.percentile(out.xyz, 99, 0)
+    assert abs(lo[2]) < 0.02 and abs(hi[2] - 0.25) < 0.02  # upright, base at 0
+    assert abs((hi - lo)[0] - 1.0) < 0.05 and abs((hi - lo)[1] - 0.5) < 0.05  # width along x, scaled by 0.5
+    assert fit["anisotropy"] < 1.05
+
+
+def test_idol_prefetch_runs_once_and_imports_hit_the_cache(tmp_path):
+
+    from mise.products.idol import IdolColab
+
+    from .conftest import synthetic_sofa_splat
+
+    imgs = []
+    for n in ("a", "b"):
+        imgs.append(tmp_path / f"{n}.jpg")
+        imgs[-1].write_bytes(b"\xff\xd8fake")
+    calls = []
+
+    def runner(cmd, log):
+        inp = Path(cmd[cmd.index("--idol") + 1])
+        out = Path(cmd[cmd.index("--out") + 1])
+        out.mkdir(parents=True, exist_ok=True)
+        jobs = json.loads((inp / "images.json").read_text())
+        calls.append(jobs)
+        for j in jobs:
+            stem = Path(j["name"]).stem
+            synthetic_sofa_splat(out / f"{stem}.ply")
+            (out / f"{stem}_camera.json").write_text(json.dumps({"yaw": 0.0, "pitch": 0.0}))
+        log.write_text("ok")
+        return 0
+
+    g = IdolColab(repo=tmp_path, runner=runner, cache_dir=tmp_path / "cache")
+    got = g.prefetch([(str(i), "synthetic") for i in imgs], tmp_path / "batch")
+    assert all(got.values()) and len(calls) == 1 and len(calls[0]) == 2
+    res = g.generate(str(imgs[1]), tmp_path / "gen", image_type="synthetic")
+    assert len(calls) == 1 and res.path.exists() and res.camera_dir is not None  # from the cache, no new run
+    assert g.prefetch([(str(imgs[0]), "synthetic")], tmp_path / "batch2") == {str(imgs[0]): True} and len(calls) == 1
+
+
+def test_rug_is_laid_flat_from_its_photo(tmp_path):
+    import io
+
+    from PIL import Image
+
+    from mise.pipeline import ply
+    from mise.products.importer import ImportRequest, run_import
+    from mise.products.listing import Listing
+
+    im = Image.new("RGB", (400, 300), (255, 255, 255))  # white backdrop, a 300 x 200 red rug, wider than deep
+    im.paste((200, 40, 40), (50, 50, 350, 250))
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+    li = Listing(url="https://x/rug", retailer="x", title="Rug", price=99.0, currency="USD",
+                 raw_dims='79"W x 118"D x 0.75"H', images=["img"])
+
+    class NoGen:
+        def generate(self, *a, **k):
+            raise AssertionError("rugs don't go to the generator")
+
+    r = run_import(ImportRequest(url=li.url, category="rug"), tmp_path / "assets", NoGen(), listing=li,
+                   fetch_image=lambda url: buf.getvalue())
+    assert r.asset.asset_kind == "splat" and r.asset.status == "ready"
+    s = ply.read_ply(tmp_path / r.asset.asset)
+    ext = s.xyz.max(0) - s.xyz.min(0)
+    assert abs(ext[0] - 2.0) < 0.03 and abs(ext[1] - 3.0) < 0.03 and ext[2] < 0.01  # turned to W x D, flat
+    assert (s.rgb()[:, 0] > 0.6).mean() > 0.95  # the rug, not the white backdrop
+
+
+def test_straight_on_photo_takes_depth_from_the_listing(tmp_path):
+    """Width and height agree with the listing, depth is the model's guess (+50%): a straight-on photo
+    is accepted with the listed depth; the same model seen from an angle is rejected."""
+
+    import numpy as np
+
+    from mise.pipeline import ply
+    from mise.products.idol import IdolResult, idol_camera_dir
+    from mise.products.importer import ImportRequest, run_import
+    from mise.products.listing import Listing
+
+    rng = np.random.default_rng(1)
+    # Idol's frame (z up), front toward +y: 2.0 wide, 1.5 deep (listed 1.0), 0.8 high; saved with up = -y
+    P = rng.uniform([-1, -0.75, 0], [1, 0.75, 0.8], (6000, 3))
+    saved = np.stack([P[:, 0], -P[:, 2], P[:, 1]], 1).astype(np.float32)
+    n = len(saved)
+    ply.write_ply(tmp_path / "m.ply", ply.Splat(xyz=saved, f_dc=np.zeros((n, 3), np.float32), f_rest=None,
+                  opacity=np.full(n, 5.0, np.float32), scale=np.full((n, 3), -5.0, np.float32),
+                  rot=np.tile([1.0, 0, 0, 0], (n, 1)).astype(np.float32)))
+    li = Listing(url="https://x/sofa", retailer="x", title="Sofa", price=1.0, currency="USD",
+                 raw_dims='78.7"W x 39.4"D x 31.5"H', images=["img"])
+
+    def gen(yaw):
+        class G:
+            def generate(self, image_url, out_dir, image_type="real", mesh=False):
+                return IdolResult(kind="splat", path=tmp_path / "m.ply", up_axis=(0.0, -1.0, 0.0), raw={},
+                                  up_certain=True, camera_dir=idol_camera_dir({"yaw": yaw, "pitch": 0.05}))
+        return G()
+
+    r = run_import(ImportRequest(url=li.url, category="sofa"), tmp_path / "a", gen(0.0), listing=li)
+    assert r.asset.status == "ready" and abs(r.asset.dims.d - 1.0) < 0.05 and abs(r.asset.dims.w - 2.0) < 0.05
+    assert any("straight-on" in w for w in r.asset.warnings)
+    r2 = run_import(ImportRequest(url=li.url, category="sofa"), tmp_path / "b", gen(0.8), listing=li)
+    assert r2.asset.status == "fallback_box"

@@ -5,7 +5,7 @@ import pytest
 
 from mise.scene import geometry as g
 from mise.scene import placement
-from mise.scene.checks import check_layout, check_objects
+from mise.scene.checks import check_layout
 from mise.scene.models import MAIN, Dims, Pose, SceneObject
 from mise.scene.store import PermissionError_
 
@@ -155,3 +155,14 @@ def test_persistence_roundtrip(store, tmp_path):
     s = again.load("demo-bedroom")
     assert math.isclose(s.find(v.id, "desk_1").pose.x, 3.8)
     assert len(again.ops("demo-bedroom")) == 2
+
+
+def test_carried_objects_keep_their_height_on_the_support(store):
+    """A scanned desk's box runs up to its monitors' tops: things on it rest lower than its height."""
+    sid = "demo-bedroom"
+    v = store.create_variant(sid, "x")
+    s = store.load(sid)
+    lamp_z = s.find(v.id, "lamp_1").pose.z
+    store.move(sid, v.id, "nightstand_1", x=1.0, y=0.9, snap=False)
+    store.move(sid, v.id, "nightstand_1", x=1.2, y=0.9, snap=False)
+    assert math.isclose(store.load(sid).find(v.id, "lamp_1").pose.z, lamp_z)

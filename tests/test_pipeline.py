@@ -48,31 +48,6 @@ def test_normalize_recovers_metric_z_up_axis_aligned():
     assert np.allclose(ext, [2.94, 3.92], atol=0.08)  # walls on axes -> tight extents
 
 
-def test_scale_from_markers_and_held_out():
-    rng = np.random.default_rng(0)
-    K = np.array([[800, 0, 320], [0, 800, 240], [0, 0, 1.0]])
-    true_scale = 2.0  # meters per model unit
-    side = 0.15
-    corners_m = np.array([[0, 0, 0], [side, 0, 0], [side, side, 0], [0, side, 0]]) + [1.0, 1.0, 0]
-    corners_model = corners_m / true_scale
-    cams, dets = {}, {}
-    for i in range(5):
-        R = ply.rot_z(10 * i) @ np.array([[1, 0, 0], [0, -1, 0], [0, 0, -1.0]])
-        C = np.array([0.5 + 0.05 * i, 0.5, 1.5])  # camera center (model units) above the marker
-        t = -R @ C
-        cams[f"f{i}"] = scale.Camera(K=K, R=R, t=t)
-        uv = []
-        for X in corners_model:
-            x = K @ (R @ X + t)
-            uv.append(x[:2] / x[2] + rng.normal(0, 0.1, 2))
-        dets[f"f{i}"] = {7: np.array(uv)}
-    ms = scale.marker_scales(cams, dets, side)
-    assert len(ms) == 1 and abs(ms[0].scale - true_scale) / true_scale < 0.01
-    held = [scale.HeldOut("room length", (0, 0, 0), (4.2 / true_scale, 0, 0), 4.2)]
-    rep = scale.build_report(ms, held)
-    assert rep.verdict == "pass" and abs(rep.held_out[0]["error_pct"]) < 1
-
-
 def test_decompose_package(tmp_path):
     rng = np.random.default_rng(0)
     room = np.c_[rng.uniform(0, 4, 8000), rng.uniform(0, 3, 8000), rng.uniform(-0.01, 0.01, 8000)]

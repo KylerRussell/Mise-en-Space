@@ -363,6 +363,58 @@ retried, and can render splats from given cameras (`--render A.ply B.ply --camer
   wall, FULLMAKT rug, POÄNG facing the sofa, BILLY on the west wall), no new hard violations,
   shopping list $527.99. Not judged by the owner yet.
 
+## Idol running, and scanned objects rebuilt by it (2026-11-28)
+
+- **Idol runs on Colab** (`scripts/colab/idol_run.py`). While Meta's hand approval of DINOv3 was pending it ran
+  with timm's ungated port of the same weights (`--dinov3 auto` picks the official one when the account
+  may use it, as it now can). About 55 s per object on an A100, 76-100 s to load.
+- **Idol's saved .ply is up = -y**, not y-up as its docstring says (`save_ply` turns z-up +90 deg about x).
+  `products/idol.py` `IDOL_PLY_UP`; the importer trusts it (`up_certain`) and takes the front from Idol's
+  predicted input camera (`idol_camera_dir`). POÄNG and BILLY import with anisotropy 1.03 and 1.09.
+- **Scanned objects from the video, made whole** (`pipeline/object_views.py`): the best frame of each
+  object (wholly in view, large, labelled as that kind), a crop with a hint mask from the labels; on
+  the VM BiRefNet's cut-out is kept only where it meets the hint. `place` heads Idol's object from its
+  predicted camera and the frame's camera, scales it to the scanned box, and `adopt` swaps it in where
+  the cut-out covered >= 30% of the hint (`objects/<id>-idol.ply`; the scanned splat stays). On home-v4:
+  16 tried, 10 adopted (bin, toy box, office chair, stools, sofa, cube shelf, two plants, side table,
+  desk), 5 rejected by the rule (built-in cabinets and a wall the scan had called storage, a blurred
+  dresser, the monitors), the kitchen counter skipped by eye. Run by hand this time (crops ->
+  `run_learned_recon.py NAME --idol DIR` -> `adopt`); `scene.before-idol.json` is the scene before.
+
+## A real redesign brief (2026-11-29)
+
+From the owner's reference photo (moody mid-century: walnut, greige, camel leather), three layouts
+of `home-v4`: A moves the computer to the bedroom and puts dining by the window (recommended), B keeps
+the desk at the window (no room for dining or a lounge chair), C is A with paint and a new floor.
+What it took:
+- **Batch Idol**: `mise idol-prefetch URL...` runs one Colab job for many product pages (about 16 s each
+  after a ~3 min start); `IdolColab` keeps results by image URL, so imports then take seconds.
+- **Straight-on photos**: a front view can't show depth, and Idol guesses it (the table came out nearly
+  round, the sofa +54%). When Idol's predicted camera is straight-on and the fit isn't clean, the importer
+  scales on width and height and takes depth from the listing (`importer.straight_on`,
+  `depth_from_listing`, exact per-axis stretch `ply.scale_axes`).
+- **Rugs** are laid flat from their top-down listing photo (`importer.flat_splat_from_photo`): Idol reads
+  a top-down rug as an upright panel.
+- Cut-out product photos with a drop shadow in their alpha are flattened on white before Idol.
+- Things resting on a moved object keep their height on it (a scanned desk's box runs to the monitors).
+- The MCP `move_object` takes `support` (a plant off a dresser onto the floor).
+- Not modelled: track lights, blinds, the table lamp (its photo's cord made the model too wide).
+
+## Photo-like pictures of a layout, and a cleanup (2026-11-29)
+
+- **GPU renders from chosen cameras.** `mise scene-splat` writes a layout as one splat (crop it to the
+  room to keep the upload small). `run_learned_recon.py NAME --render ... --cameras cameras.json`
+  then renders it on Colab: the views need no photo, and `--depth` also saves each splat's image and
+  depth. These look like the editor and are faithful to the layout.
+- **Photo finish** (`photo_finish.py`, `--finish DIR`): Qwen-Image-Edit-2509, Apache 2.0 and ungated,
+  about 50 s an image on a G4. It needs a 70+ GB GPU; a 40 GB A100 ran out of memory even with model
+  offload. A prompt that listed the whole room made it add furniture that was out of view, so each
+  prompt names only what that camera sees. Two seeds per view: one sometimes bleaches walnut pale.
+  The view across a dining table toward the sofa still gained a second armchair. The results are an
+  impression, shown beside the faithful renders.
+- **Removed:** the marker path (ArUco detection, marker sheets, `scale-report`) and the Nerfstudio
+  command printer (`stage-commands`). Scale comes from an object of known size in the video.
+
 ## Next steps
 
 1. Stage 1 loose ends: the main room's 4.88 m span (-6%: the outline stops at the desk), the

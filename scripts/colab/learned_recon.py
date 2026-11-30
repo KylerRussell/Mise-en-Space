@@ -100,8 +100,6 @@ def install(model: str) -> None:
 
 
 def load_model(model: str, model_id: str | None, with_k: bool = False):
-    import torch
-
     if model in EXTERNAL:
         if with_k and model in TAKES_K:  # the same model, told to use the given intrinsics
             from mapanything.models import _init_hydra_config, init_model
