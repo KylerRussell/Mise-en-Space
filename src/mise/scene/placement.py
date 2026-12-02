@@ -25,11 +25,15 @@ class Relation(BaseModel):
       * ``center``        center of the room's bounding box (or ``at`` = [x, y]).
     """
 
-    relation: Literal["against_wall", "facing", "in_front_of", "behind", "left_of", "right_of", "on_top_of", "center"]
+    relation: Literal[
+        "against_wall", "facing", "in_front_of", "behind", "left_of", "right_of",
+        "on_top_of", "center", "on_ceiling", "on_wall",
+    ]
     target: str | None = None
     distance: float = 0.0
     along: float | None = None
     at: tuple[float, float] | None = None
+    height_m: float | None = None
     face_target: bool = False
 
 
@@ -43,19 +47,32 @@ def snap_yaw(yaw: float, step: float = 15.0) -> float:
     return g.wrap_deg(round(yaw / step) * step)
 
 
-def support_height(support: str, objects: dict[str, SceneObject]) -> float | None:
+def _ceiling_at(room: Room, x: float, y: float) -> float:
+    for sp in room.space_list():
+        if g.point_in_polygon((x, y), sp.polygon):
+            return float(sp.ceiling_height or room.ceiling_height)
+    return float(room.ceiling_height)
+
+
+def support_height(support: str, objects: dict[str, SceneObject], room: Room | None = None,
+                   obj: SceneObject | None = None) -> float | None:
     if support == "floor":
         return 0.0
-    if support.startswith("wall:") or support == "ceiling":
-        return None  # wall-mounted or hung from the ceiling: keep z
+    if support == "ceiling":
+        if room is not None and obj is not None and obj.pose.z <= 1e-3:
+            ch = _ceiling_at(room, obj.pose.x, obj.pose.y)
+            return max(0.0, ch - obj.extent().h)
+        return None
+    if support.startswith("wall:"):
+        return None  # wall-mounted: keep z (mounting height)
     base = objects.get(support)
     if base is None:
         return 0.0
-    return base.pose.z + base.extent().h
+    return base.pose.z + base.support_top_height()
 
 
-def apply_support(obj: SceneObject, objects: dict[str, SceneObject]) -> None:
-    z = support_height(obj.support, objects)
+def apply_support(obj: SceneObject, objects: dict[str, SceneObject], room: Room | None = None) -> None:
+    z = support_height(obj.support, objects, room=room, obj=obj)
     if z is not None:
         obj.pose.z = round(z, 4)
 
@@ -88,7 +105,7 @@ def snap(obj: SceneObject, room: Room, objects: dict[str, SceneObject], yaw_step
         wid = snap_to_wall(obj, room, wall_dist)
         if wid:
             notes.append(f"snapped back to wall {wid}")
-    apply_support(obj, objects)
+    apply_support(obj, objects, room=room)
     return notes
 
 
@@ -117,6 +134,28 @@ def resolve_relation(obj: SceneObject, rel: Relation, room: Room, objects: dict[
             pose.x, pose.y = float(c[0]), float(c[1])
         support = "floor"
         note = "centered"
+    elif rel.relation == "on_ceiling":
+        if rel.at:
+            pose.x, pose.y = float(rel.at[0]), float(rel.at[1])
+        else:
+            poly = np.asarray(room.space(rel.target).polygon if rel.target else room.floor_polygon)
+            c = (poly.min(axis=0) + poly.max(axis=0)) / 2
+            pose.x, pose.y = float(c[0]), float(c[1])
+        support = "ceiling"
+        note = f"mounted on ceiling at ({pose.x:.2f}, {pose.y:.2f})"
+    elif rel.relation == "on_wall":
+        if not rel.target:
+            raise ValueError("on_wall needs a wall id as target")
+        wall = room.wall(rel.target)
+        n = g.wall_inward_normal(wall, room)
+        along = wall.length / 2 if rel.along is None else rel.along
+        half = obj.extent().w / 2
+        along = float(np.clip(along, half, max(half, wall.length - half)))
+        p = g.wall_point(wall, along) + n * (rel.distance + obj.extent().d / 2)
+        pose.x, pose.y, pose.yaw = float(p[0]), float(p[1]), g.yaw_facing(n)
+        pose.z = float(rel.height_m if rel.height_m is not None else 1.65)
+        support = f"wall:{wall.id}"
+        note = f"mounted on wall {wall.id} at z={pose.z:.2f} m"
     else:
         tgt = objects.get(rel.target or "")
         if tgt is None:
@@ -152,5 +191,5 @@ def resolve_relation(obj: SceneObject, rel: Relation, room: Room, objects: dict[
             note = f"{rel.relation.replace('_', ' ')} {tgt.id}, gap {rel.distance:.2f} m"
     tmp = obj.model_copy(deep=True)
     tmp.pose, tmp.support = pose, support
-    apply_support(tmp, objects)
+    apply_support(tmp, objects, room=room)
     return Placement(pose=tmp.pose, support=support, note=note)

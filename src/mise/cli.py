@@ -13,6 +13,9 @@
   mise learned-scan VIDEO --scene ID  video -> scene with a learned model on Colab (rough pass, room windows, chain)
   mise join-poses OUT DIR DIR...    join learned solves of overlapping stretches into one (for --poses)
   mise calibrate FRAMES [--t0 --t1] the camera's intrinsics from a CPU solve of one stretch (intrinsics.json)
+  mise meshify SCENE [options]      align/adopt PBR GLB meshes or convert splats -> GLBs
+  mise extract-floor SCENE ...      extract rectified HD floor texture from solved video frames
+  mise cycles-render SCENE ...      path-traced Blender Cycles render (+ optional low-denoise polish)
 """
 
 from __future__ import annotations
@@ -329,9 +332,13 @@ def cmd_idol_prefetch(args):
     """Product pages (or image URLs) -> one Idol run on Colab for all their images, cached for import."""
     import tempfile
 
+    from .products.cutout import LAMP_CATEGORIES, cutouts_first, lamp_source
     from .products.idol import IdolColab
+    from .products.importer import _get_bytes
     from .products.listing import fetch_listing
 
+    g = IdolColab(gpu=args.gpu)
+    lamp = args.category.strip().lower() in LAMP_CATEGORIES
     items = []
     for u in args.urls:
         if u.lower().split("?")[0].endswith((".jpg", ".jpeg", ".png", ".webp")):
@@ -345,11 +352,103 @@ def cmd_idol_prefetch(args):
         if not lst.images:
             print(f"skip {u}: no product image on the page")
             continue
-        items.append((lst.images[0], args.image_type))
-        print(f"{(lst.title or u)[:60]}: {lst.images[0]}")
-    g = IdolColab(gpu=args.gpu)
+        img = cutouts_first(lst.images, _get_bytes)[0]  # the photo the import will pick
+        src = lamp_source(img, _get_bytes, g.cache_dir.parent / "cleaned") if lamp else None
+        items.append((src or img, args.image_type))
+        print(f"{(lst.title or u)[:60]}: {img}{' (cord taken out)' if src else ''}")
     got = g.prefetch(items, Path(tempfile.mkdtemp(prefix="idol-batch-")))
     print(f"{sum(got.values())} of {len(got)} cached in {g.cache_dir}")
+
+
+def cmd_meshify(args):
+    """Adopt/align mesh-native PBR GLBs into a scene, or convert object splats to GLBs."""
+    from .pipeline.meshify import adopt_glb_meshes, splat_to_glb
+    from .scene.models import Scene
+
+    scene_dir = Path(args.data) / args.scene
+    if args.from_glb:
+        rep = adopt_glb_meshes(
+            scene_dir, Path(args.from_glb),
+            align=not args.no_align, y_up_input=not args.z_up,
+        )
+        print(json.dumps(rep, indent=2))
+        return
+
+    if args.local_poisson:
+        scene = Scene.model_validate_json((scene_dir / "scene.json").read_text())
+        out_dir = scene_dir / "objects"
+        out_dir.mkdir(exist_ok=True)
+        rep = {}
+        for o in scene.objects:
+            if not o.asset or not o.asset.endswith(".ply"):
+                continue
+            src = scene_dir / o.asset
+            if not src.exists():
+                continue
+            dst = out_dir / f"{o.id}.glb"
+            rep[o.id] = splat_to_glb(src, dst, target_tris=args.target_tris)
+            o.asset = f"objects/{o.id}.glb"
+            o.asset_kind = "mesh"
+            o.asset_transform = None
+        (scene_dir / "scene.json").write_text(scene.model_dump_json(indent=2))
+        print(json.dumps(rep, indent=2))
+        return
+
+    if args.crops:
+        import subprocess
+
+        launcher = Path(__file__).resolve().parents[2] / "scripts" / "colab" / "run_learned_recon.py"
+        out_dir = Path(args.out or Path(args.data).parent / "scans" / "meshify" / args.scene)
+        cmd = [sys.executable, str(launcher), f"{args.scene}-meshify", "--meshify", str(args.crops),
+               "--out", str(out_dir), "--gpu", args.gpu, "--backend", args.backend]
+        subprocess.run(cmd, check=True)
+        rep = adopt_glb_meshes(scene_dir, out_dir, align=not args.no_align, y_up_input=True)
+        print(json.dumps(rep, indent=2))
+        return
+
+    raise SystemExit("specify --from-glb DIR, --local-poisson, or --crops DIR")
+
+
+def cmd_extract_floor(args):
+    """Extract a high-resolution, perspective-rectified seamless floor texture from solved video frames."""
+    from .pipeline.meshify import extract_rectified_floor_texture
+
+    scene_dir = Path(args.data) / args.scene
+    cams = json.loads(Path(args.cameras).read_text())
+    rep = extract_rectified_floor_texture(
+        scene_dir, cams, Path(args.frames),
+        space_id=args.space, patch_m=args.patch_m, px_per_m=args.px_per_m,
+        out_rel=args.out_rel, update_scene=args.update_scene,
+    )
+    print(json.dumps(rep, indent=2))
+
+
+def cmd_cycles_render(args):
+    """Path-traced photorealistic Blender Cycles render (+ optional low-denoise micro-detail polish)."""
+    from .pipeline.photoreal import render_cycles_scene
+
+    scene_dir = Path(args.data) / args.scene
+    rep = render_cycles_scene(
+        scene_dir,
+        Path(args.out),
+        variant=args.variant,
+        cameras=Path(args.cameras) if args.cameras else None,
+        glb_dir=Path(args.glb_dir) if args.glb_dir else None,
+        screen_textures_dir=Path(args.screen_textures_dir) if args.screen_textures_dir else None,
+        light=args.light,
+        samples=args.samples,
+        width=args.width,
+        height=args.height,
+        exposure=args.exposure,
+        window_energy=args.window_energy,
+        default_curtains=args.default_curtains,
+        polish=args.polish,
+        polish_strength=args.polish_strength,
+        local=args.local,
+        gpu=args.gpu,
+        session_name=f"mise-cycles-{args.scene}",
+    )
+    print(json.dumps(rep, indent=2))
 
 
 def main(argv=None):
@@ -410,7 +509,9 @@ def main(argv=None):
     a.add_argument("--dims"); a.add_argument("--mesh", action="store_true"); a.set_defaults(fn=cmd_import)
     a = sub.add_parser("idol-prefetch", help="run Idol once on Colab for many product pages; imports then use the cache")
     a.add_argument("urls", nargs="+"); a.add_argument("--image-type", default="synthetic", choices=["real", "synthetic"])
-    a.add_argument("--gpu", default="A100,L4,G4,H100"); a.set_defaults(fn=cmd_idol_prefetch)
+    a.add_argument("--gpu", default="A100,L4,G4,H100")
+    a.add_argument("--category", default="furniture", help="as for the import; lamps get their cord taken out")
+    a.set_defaults(fn=cmd_idol_prefetch)
 
     a = sub.add_parser("scan"); a.add_argument("video"); a.add_argument("--scene", required=True); a.add_argument("--name", default="Scanned home")
     a.add_argument("--fps", type=float, default=3.0); a.add_argument("--scale", type=float, help="known scale (e.g. 1.0 for LiDAR poses); default: from camera height")
@@ -447,6 +548,50 @@ def main(argv=None):
     a.add_argument("--t0", type=float, default=0.0); a.add_argument("--t1", type=float, default=60.0)
     a.add_argument("--work", help="scratch folder (default: FRAMES/calibration)")
     a.set_defaults(fn=cmd_calibrate)
+
+    a = sub.add_parser("meshify", help="align/adopt mesh-native PBR GLBs (Hunyuan3D-2/TRELLIS) or Poisson-mesh splats")
+    a.add_argument("scene")
+    a.add_argument("--from-glb", help="folder of generated .glb meshes to align and adopt into the scene")
+    a.add_argument("--crops", help="folder of object cutouts + images.json to reconstruct on Colab via Hunyuan3D-2")
+    a.add_argument("--backend", default="hunyuan3d", choices=["hunyuan3d", "poisson"])
+    a.add_argument("--local-poisson", action="store_true", help="convert scene .ply splats locally via open3d")
+    a.add_argument("--target-tris", type=int, default=45000)
+    a.add_argument("--no-align", action="store_true", help="copy GLBs as-is without Chamfer yaw/dim alignment")
+    a.add_argument("--z-up", action="store_true", help="input GLBs are already Z-up (skip glTF Y-up -> Z-up rotation)")
+    a.add_argument("--gpu", default="A100,L4,G4,H100")
+    a.add_argument("--out", help="output folder for Colab meshify downloads")
+    a.set_defaults(fn=cmd_meshify)
+
+    a = sub.add_parser("extract-floor", help="extract a high-res perspective-rectified floor texture from video frames")
+    a.add_argument("scene")
+    a.add_argument("--cameras", required=True, help="cameras.json from splat-run/home/")
+    a.add_argument("--frames", required=True, help="folder of video frames")
+    a.add_argument("--space", default="room_1")
+    a.add_argument("--patch-m", type=float, default=1.2)
+    a.add_argument("--px-per-m", type=int, default=512)
+    a.add_argument("--out-rel", help="relative path inside scene dir (default: finishes/floor_<space>_hd.jpg)")
+    a.add_argument("--update-scene", action="store_true", help="update scene.json floor texture & size_m")
+    a.set_defaults(fn=cmd_extract_floor)
+
+    a = sub.add_parser("cycles-render", help="path-traced Blender Cycles render (+ optional low-denoise polish)")
+    a.add_argument("scene")
+    a.add_argument("--variant", default="main")
+    a.add_argument("--cameras", help="cameras.json (default: auto room eye-level cameras)")
+    a.add_argument("--out", required=True, help="output directory for rendered PNGs")
+    a.add_argument("--glb-dir", help="optional override directory of object .glb meshes")
+    a.add_argument("--screen-textures-dir", help="optional directory with screen_0.png .. screen_2.png & pc_front.png")
+    a.add_argument("--light", choices=["day", "evening", "night", "overcast"])
+    a.add_argument("--samples", type=int, default=256)
+    a.add_argument("--width", type=int, default=1280)
+    a.add_argument("--height", type=int, default=720)
+    a.add_argument("--exposure", type=float, default=0.0)
+    a.add_argument("--window-energy", type=float, default=180.0)
+    a.add_argument("--default-curtains", action="store_true")
+    a.add_argument("--polish", action="store_true", help="run low-denoise photographic micro-detail polish after Cycles")
+    a.add_argument("--polish-strength", type=float, default=0.18)
+    a.add_argument("--local", action="store_true", help="run local blender binary instead of Colab GPU")
+    a.add_argument("--gpu", default="A100,L4,G4,H100")
+    a.set_defaults(fn=cmd_cycles_render)
 
     args = p.parse_args(argv)
     args.fn(args)

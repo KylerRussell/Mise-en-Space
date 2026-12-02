@@ -12,9 +12,10 @@ import numpy as np
 
 from ..pipeline import ply
 from ..scene.models import Dims, LibraryAsset, Product, upright_required
-from . import color, dimensions, orient, scale_fit
+from . import color, dimensions, glb, orient, scale_fit
+from .cutout import LAMP_CATEGORIES, cutouts_first, lamp_source
 from .idol import IdolResult
-from .listing import Listing, fetch_listing
+from .listing import Listing, ListingUnavailable, fetch_listing, retailer_of
 from .mesh import read_glb_positions
 
 
@@ -40,7 +41,8 @@ class ImportRequest:
     dims_override: str | None = None  # typed dims, e.g. '84"W x 38"D x 34"H'
     image_urls: list[str] | None = None  # override listing images (or an uploaded photo)
     image_type: Literal["real", "synthetic", "auto"] = "auto"
-    mesh: bool = False  # Idol Max (GLB) instead of base Idol (splat)
+    mesh: bool = False  # GLB mesh instead of splat (Idol Max, flat PBR GLB rug)
+    prefer_ar_glb: bool = True  # use official retailer AR .glb if embedded on the product page
     camera_dir: tuple[float, float, float] | None = None  # input camera viewing direction, asset frame
     max_attempts: int = 2
     upright_only: bool | None = None  # None = category default (see scene.models.UPRIGHT_CATEGORIES)
@@ -124,6 +126,9 @@ def depth_from_listing(listed, measured, accept: float, warn: float, fit: "scale
 
 
 def _get_bytes(url: str) -> bytes:
+    p = Path(url)
+    if not url.startswith(("http://", "https://")) and p.is_file():
+        return p.read_bytes()
     import httpx
 
     r = httpx.get(url, timeout=30, follow_redirects=True, headers={"User-Agent": "Mozilla/5.0"})
@@ -168,7 +173,16 @@ def flat_splat_from_photo(image: bytes, listed: tuple[float, float, float], spac
 def run_import(req: ImportRequest, out_dir: Path, generator: Generator | None,
                listing: Listing | None = None, fetch_image=None) -> ImportResult:
     """Run Stage 4. `out_dir` is the scene's asset directory; files go in out_dir/<asset id>/."""
-    listing = listing or fetch_listing(req.url, snapshot_dir=out_dir / "_snapshots")
+    page_note = None
+    if listing is None:
+        try:
+            listing = fetch_listing(req.url, snapshot_dir=out_dir / "_snapshots")
+        except ListingUnavailable as e:
+            if not (req.dims_override and req.image_urls):
+                raise NeedsInput(f"{e}. Give the product's W x D x H and a photo URL, and I'll import it from "
+                                 "those.", Listing(url=req.url, retailer=retailer_of(req.url))) from e
+            listing = Listing(url=req.url, retailer=retailer_of(req.url), title=req.name)
+            page_note = f"{e}: sized from the dimensions and photo given; price and stock not checked"
     raw = req.dims_override or listing.raw_dims
     if not raw:
         raise NeedsInput("The listing has no dimensions I can find. What are its width, depth and height?", listing)
@@ -187,40 +201,92 @@ def run_import(req: ImportRequest, out_dir: Path, generator: Generator | None,
                       currency=listing.currency, listed_dims=Dims(w=listed[0], d=listed[1], h=listed[2]),
                       raw_dims=parsed.raw, image_url=None, fetched_at=listing.fetched_at, in_stock=listing.in_stock)
     name = req.name or (listing.title or "Product")[:60]
-    warnings = list(parsed.notes)
+    warnings = list(parsed.notes) + ([page_note] if page_note else [])
     attempts: list[dict] = []
     images = req.image_urls or listing.images
     upright = upright_required(req.category, req.upright_only)
 
+    # Priority 1: Official retailer AR 3D model (.glb) embedded on the product page — crisp PBR mesh, zero GPU wait.
+    if req.prefer_ar_glb and listing.models_3d and req.category.strip().lower() not in FLAT_CATEGORIES:
+        for glb_url in listing.models_3d[:2]:
+            try:
+                raw_glb = fetch_image(glb_url) if fetch_image else _get_bytes(glb_url)
+                tmp_glb = adir / "ar_source.glb"
+                tmp_glb.write_bytes(raw_glb)
+                pts = read_glb_positions(tmp_glb)
+                o = orient.orient(pts, None, up_hint=np.array([0.0, 1.0, 0.0]), upright_only=upright, up_certain=True)
+                fit = scale_fit.fit_scale(listed, o.dims, req.accept, req.warn, allow_tipping=not upright)
+                attempts.append({"ar_glb": glb_url, "anisotropy": round(fit.anisotropy, 4), "gate": fit.gate, "scale": fit.scale})
+                if fit.gate != "reject":
+                    R = axis_permutation(fit.perm) @ o.R
+                    p2 = (pts @ R.T) * fit.scale
+                    lo, hi = p2.min(axis=0), p2.max(axis=0)
+                    shift = -np.array([(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, lo[2]])
+                    M = np.eye(4)
+                    M[:3, :3] = R * fit.scale
+                    M[:3, 3] = shift
+                    path = tmp_glb.rename(adir / "asset.glb")
+                    dims_m = tuple((hi - lo).tolist())
+                    product.image_url = images[0] if images else glb_url
+                    if fit.gate == "warn":
+                        warnings.append(f"size mismatch: anisotropy {fit.anisotropy:.2f} (accepted with warning)")
+                    asset = LibraryAsset(
+                        id=asset_id, name=name, category=req.category, asset=str(path.relative_to(out_dir.parent)),
+                        asset_kind="mesh", asset_transform=M.tolist(), dims=Dims(w=dims_m[0], d=dims_m[1], h=dims_m[2]),
+                        source="product", product=product, anisotropy=round(fit.anisotropy, 4),
+                        warnings=warnings + ["imported official retailer AR .glb model"],
+                        status="warning" if fit.gate == "warn" else "ready", upright_only=req.upright_only,
+                    )
+                    return ImportResult(asset=asset, attempts=attempts, listing=listing)
+            except Exception as e:
+                attempts.append({"ar_glb": glb_url, "error": str(e)})
+
     if req.category.strip().lower() in FLAT_CATEGORIES and images:
         # A rug: its listing photo is a top-down picture of it already, and an image-to-3D model reads
-        # it as an upright panel. Lay the photo out flat at the listed size instead.
+        # it as an upright panel. Lay the photo out flat at the listed size (PBR GLB when mesh=True, else splat).
         try:
             data = fetch_image(images[0]) if fetch_image else _get_bytes(images[0])
-            path = adir / "asset.ply"
-            ply.write_ply(path, flat_splat_from_photo(data, listed))
+            if req.mesh:
+                path = glb.flat_glb_from_photo(data, listed, adir / "asset.glb")
+                kind = "mesh"
+            else:
+                path = adir / "asset.ply"
+                ply.write_ply(path, flat_splat_from_photo(data, listed))
+                kind = "splat"
             product.image_url = images[0]
             asset = LibraryAsset(
                 id=asset_id, name=name, category=req.category, asset=str(path.relative_to(out_dir.parent)),
-                asset_kind="splat", dims=Dims(w=listed[0], d=listed[1], h=listed[2]), source="product",
+                asset_kind=kind, dims=Dims(w=listed[0], d=listed[1], h=listed[2]), source="product",
                 product=product, anisotropy=1.0, status="ready", upright_only=True,
                 warnings=warnings + ["made flat from the listing's top-down photo at the listed size"])
-            return ImportResult(asset=asset, attempts=[{"image": images[0], "flat": True}], listing=listing)
+            return ImportResult(asset=asset, attempts=[{"image": images[0], "flat": True, "kind": kind}], listing=listing)
         except Exception as e:  # fall through to the generator
             attempts.append({"image": images[0], "flat": True, "error": str(e)})
 
+    fetch = fetch_image  # None in offline use: photos are then taken as listed
+    if fetch and not req.image_urls and len(images) > 1:  # a styled room shot first in the gallery: try the cut-outs before it
+        images = cutouts_first(images, fetch)
     for img in images[: max(1, req.max_attempts)]:
+        source = img  # what the generator reads; a cleaned copy for a lamp
+        if fetch and req.category.strip().lower() in LAMP_CATEGORIES and getattr(generator, "accepts_paths", False):
+            try:
+                cleaned = lamp_source(img, fetch, generator.cache_dir.parent / "cleaned")
+            except Exception:
+                cleaned = None
+            if cleaned:
+                source = cleaned
+                warnings.append("the lamp's cord was taken out of its photo before 3D generation")
         if generator is None:
             attempts.append({"image": img, "error": "no generator configured (set FAL_KEY)"})
             break
         image_type = req.image_type
         if image_type == "auto":
             try:
-                image_type = guess_image_type(fetch_image(img)) if fetch_image else "real"
+                image_type = guess_image_type(fetch(img)) if fetch else "real"
             except Exception:
                 image_type = "real"
         try:
-            res = generator.generate(img, adir / f"gen{len(attempts)}", image_type=image_type, mesh=req.mesh)
+            res = generator.generate(source, adir / f"gen{len(attempts)}", image_type=image_type, mesh=req.mesh)
             pts, w = _points_from_result(res)
             o = orient.orient(pts, w, up_hint=np.array(res.up_axis) if res.up_axis else None, upright_only=upright,
                               up_certain=bool(getattr(res, "up_certain", False)),

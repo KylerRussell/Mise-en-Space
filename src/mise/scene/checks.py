@@ -274,8 +274,15 @@ def _walkway_checks(room: Room, objects, rules, fps, only) -> list[Violation]:
         out[ok] = [find(int(i)) for i in lab[ok]]
         return out
 
-    def bottleneck(op_cells: list[tuple[int, int]]) -> str:
+    def bottleneck(near: list[Opening], radius: float = 1.5) -> str:
+        """The object that crowds the walkway most within `radius` of these doors (not the whole home's)."""
         cand = (dist > 0) & (dist < rules.walkway_min / 2)
+        if near:
+            close = np.zeros(len(pts), dtype=bool)
+            for op in near:
+                c = g.wall_point(room.wall(op.wall), op.center)
+                close |= np.linalg.norm(pts - c, axis=1) < radius
+            cand &= close
         if not cand.any() or not floor_objs:
             return ""
         ks = nearest[cand]
@@ -303,14 +310,14 @@ def _walkway_checks(room: Room, objects, rules, fps, only) -> list[Violation]:
         if labels[op.id] < 0:
             out.append(Violation(
                 kind="walkway", severity="hard", objects=[], amount_m=rules.walkway_min,
-                message=f"no {rules.walkway_min:.2f} m wide approach to door {op.id}{bottleneck([])}",
+                message=f"no {rules.walkway_min:.2f} m wide approach to door {op.id}{bottleneck([op])}",
             ))
     good = [op for op in walk_doors if labels[op.id] >= 0]
     for a, b in zip(good, good[1:]):
         if labels[a.id] != labels[b.id]:
             out.append(Violation(
                 kind="walkway", severity="hard", objects=[], amount_m=rules.walkway_min,
-                message=f"doors {a.id} and {b.id} are not joined by a {rules.walkway_min:.2f} m walkway{bottleneck([])}",
+                message=f"doors {a.id} and {b.id} are not joined by a {rules.walkway_min:.2f} m walkway{bottleneck([a, b])}",
             ))
 
     # Access to furniture from a door.

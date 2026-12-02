@@ -22,10 +22,21 @@ from ..scene.models import Pose, Room, Scene, SceneObject
 
 HARD_W = 50.0
 
+# Functional clearance needed in front of furniture (+local y): chair pull-out, drawers, knee space
+ERGONOMIC_FRONT_CLEARANCE: dict[str, float] = {
+    "desk": 0.75,
+    "dresser": 0.55,
+    "wardrobe": 0.65,
+    "sofa": 0.45,
+    "armchair": 0.45,
+    "dining_table": 0.75,
+}
+
 
 class Constraint(BaseModel):
     kind: Literal["against_wall", "near", "far_from", "distance", "facing", "in_front_of", "beside", "parallel",
-                  "centered_on_wall", "away_from_window", "at"]
+                  "centered_on_wall", "away_from_window", "at", "rug_under", "aligned_with", "flanking",
+                  "front_clearance"]
     obj: str
     target: str | None = Field(None, description="object id, or wall id ('wall:2' / '2') for wall constraints")
     min: float | None = None
@@ -84,11 +95,54 @@ def constraint_cost(c: Constraint, objs: dict[str, SceneObject], room: Room) -> 
                 depth = c.min if c.min is not None else 0.8
                 worst = max(worst, g.penetration_depth(g.opening_zone(op, room, depth), fp))
         return worst
+    if c.kind == "front_clearance":
+        depth = c.min if c.min is not None else ERGONOMIC_FRONT_CLEARANCE.get(o.category.lower(), 0.65)
+        e = o.extent()
+        c_zone = center + front * (e.d / 2 + depth / 2)
+        hw, hd = e.w * 0.45, depth / 2
+        zone = np.array([
+            c_zone - right * hw - front * hd,
+            c_zone + right * hw - front * hd,
+            c_zone + right * hw + front * hd,
+            c_zone - right * hw + front * hd,
+        ])
+        pen = g.outside_amount_multi(zone, room.polygons())
+        for other in objs.values():
+            if other.id == o.id or other.support == o.id or other.category in checks.FLOOR_IGNORED:
+                continue
+            # Chairs tucked in front of a desk/table are expected in the desk's front zone
+            if o.category.lower() in ("desk", "dining_table", "table") and "chair" in other.category.lower():
+                continue
+            pen += g.penetration_depth(zone, g.object_footprint(other))
+        return pen
     if t is None:
         return 0.0
     tc = np.array([t.pose.x, t.pose.y])
     tfp = g.object_footprint(t)
     gap = g.polygon_distance(fp, tfp)
+    if c.kind == "rug_under":
+        # Anchor rug (obj) centered laterally with target (sofa/bed), tucked under its front legs (~0.25-0.45 m)
+        t_right, t_front = g.local_axes(t.pose.yaw)
+        rel = center - tc
+        lat = abs(float(rel @ t_right))
+        tuck = c.min if c.min is not None else min(0.35, t.extent().d * 0.35)
+        want_ahead = t.extent().d / 2 - tuck + o.extent().d / 2
+        ahead = float(rel @ t_front)
+        par = min(abs(g.wrap_deg(o.pose.yaw - t.pose.yaw)) % 180, 180 - (abs(g.wrap_deg(o.pose.yaw - t.pose.yaw)) % 180)) / 90
+        return lat + abs(ahead - want_ahead) + 0.5 * par
+    if c.kind == "aligned_with":
+        t_right, t_front = g.local_axes(t.pose.yaw)
+        rel = center - tc
+        back_diff = abs(float(rel @ t_front) - (t.extent().d - o.extent().d) / 2)
+        par = min(abs(g.wrap_deg(o.pose.yaw - t.pose.yaw)) % 180, 180 - (abs(g.wrap_deg(o.pose.yaw - t.pose.yaw)) % 180)) / 90
+        return back_diff + 0.4 * par
+    if c.kind == "flanking":
+        t_right, t_front = g.local_axes(t.pose.yaw)
+        rel = center - tc
+        lat_gap = abs(float(rel @ t_right)) - t.extent().w / 2 - o.extent().w / 2
+        lo, hi = c.min if c.min is not None else 0.05, c.max if c.max is not None else 0.35
+        front_off = abs(float(rel @ t_front))
+        return max(0.0, lo - lat_gap) + max(0.0, lat_gap - hi) + 0.6 * front_off
     if c.kind == "near":
         return max(0.0, gap - (c.max if c.max is not None else 0.5))
     if c.kind == "far_from":
@@ -225,8 +279,11 @@ def solve_layout(scene: Scene, variant: str, constraints: list[Constraint], mova
             o.pose.y += rng.normal(0, sigma)
         elif r < 0.8:
             o.pose.yaw = g.wrap_deg(o.pose.yaw + rng.choice([-90, 90, 180, -15, 15]))
-        elif r < 0.9:
+        elif r < 0.9 and o.category not in checks.FLOOR_IGNORED:
             o.pose.x, o.pose.y, o.pose.yaw = wall_proposal(o)
+        elif r < 0.9:
+            o.pose.x += rng.normal(0, sigma * 0.5)
+            o.pose.y += rng.normal(0, sigma * 0.5)
         else:  # swap two movable objects
             m2 = mov[rng.integers(len(mov))]
             if m2 != m:

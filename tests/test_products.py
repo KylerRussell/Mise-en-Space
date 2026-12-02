@@ -267,3 +267,90 @@ def test_straight_on_photo_takes_depth_from_the_listing(tmp_path):
     assert any("straight-on" in w for w in r.asset.warnings)
     r2 = run_import(ImportRequest(url=li.url, category="sofa"), tmp_path / "b", gen(0.8), listing=li)
     assert r2.asset.status == "fallback_box"
+
+
+def _png(a):
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.fromarray(a).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _lamp_photo(cord=True):
+    """A lamp cut-out on white: a wide shade, a stem, a round base, and a cord trailing right."""
+    a = np.full((400, 400, 3), 255, np.uint8)
+    for y in range(60, 160):  # shade, widening downwards
+        half = 50 + (y - 60) // 2
+        a[y, 200 - half:200 + half] = (200, 200, 190)
+    a[160:340, 195:206] = (110, 70, 40)  # stem
+    a[340:352, 160:241] = (110, 70, 40)  # base disc
+    if cord:
+        a[346:349, 241:380] = (20, 20, 20)
+    return a
+
+
+def test_lamp_cord_is_taken_out_and_the_lamp_kept():
+    import io
+
+    from PIL import Image
+
+    from mise.products.cutout import strip_lamp_cord
+
+    out = strip_lamp_cord(_png(_lamp_photo()))
+    a = np.asarray(Image.open(io.BytesIO(out)).convert("RGB"))
+    assert (a[346:349, 250:380] == 255).all()  # cord gone
+    assert (a[340:352, 165:236] != 255).any(axis=2).all()  # base kept
+    assert (a[100, 160:240] != 255).any(axis=1).all()  # shade kept
+    assert strip_lamp_cord(_png(_lamp_photo(cord=False))) is None  # nothing to take out
+
+
+def test_cutouts_come_before_room_shots():
+    from mise.products.cutout import cutouts_first
+
+    room = np.random.default_rng(0).integers(0, 255, (64, 64, 3), dtype=np.uint8)
+    photos = {"room.jpg": _png(room), "cut.png": _png(_lamp_photo()), "gone.jpg": None}
+
+    def fetch(u):
+        if photos[u] is None:
+            raise OSError("404")
+        return photos[u]
+
+    assert cutouts_first(["room.jpg", "gone.jpg", "cut.png"], fetch) == ["cut.png", "room.jpg", "gone.jpg"]
+
+
+def test_lamp_import_uses_the_cutout_without_its_cord(tmp_path):
+    photos = {"https://shop.example/room.jpg": _png(np.random.default_rng(1).integers(0, 255, (64, 64, 3),
+                                                                                       dtype=np.uint8)),
+              "https://shop.example/cut.png": _png(_lamp_photo())}
+    gen = FakeGenerator([(0.37, 0.37, 0.54)])
+    gen.accepts_paths, gen.cache_dir = True, tmp_path / "idol-cache"
+    li = fake_listing(dims='14.5"W x 14.5"D x 21.25"H')
+    li.images = list(photos)
+    res = run_import(ImportRequest(url=li.url, category="lamp"), tmp_path / "assets", gen, listing=li,
+                     fetch_image=photos.__getitem__)
+    used = gen.calls[0][0]
+    assert used.endswith("-nocord.png") and Path(used).parent == tmp_path / "cleaned"
+    assert res.asset.product.image_url == "https://shop.example/cut.png"
+    assert any("cord" in w for w in res.asset.warnings)
+
+
+def test_empty_page_from_a_bot_screen_is_reported(monkeypatch, tmp_path):
+    import httpx
+
+    from mise.products import listing as L
+
+    monkeypatch.setattr(httpx, "get", lambda *a, **k: httpx.Response(202, content=b"",
+                                                                      request=httpx.Request("GET", a[0])))
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    with pytest.raises(L.ListingUnavailable, match="HTTP 202"):
+        L.fetch_listing("https://www.article.com/product/1/x")
+    with pytest.raises(NeedsInput, match="W x D x H"):  # nothing to go on: ask
+        run_import(ImportRequest(url="https://www.article.com/product/1/x", category="lamp"), tmp_path,
+                   FakeGenerator([(1, 1, 1)]))
+    res = run_import(ImportRequest(url="https://www.article.com/product/1/x", category="sofa", name="Sofa",
+                                   dims_override='86"W x 38"D x 34"H', image_urls=["https://x/1.jpg"]),
+                     tmp_path / "a", FakeGenerator([(2.18, 0.97, 0.86)]))
+    assert res.asset.name == "Sofa" and any("price and stock not checked" in w for w in res.asset.warnings)

@@ -19,14 +19,14 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from ..scene import checks, placement, render
 from ..scene import spaces as spaces_mod
-from ..scene.models import MAIN, Dims, LibraryAsset, Pose, Scene, SceneObject, upright_required
+from ..scene.models import MAIN, Dims, LibraryAsset, LightSpec, Pose, Scene, SceneObject, upright_required
 from ..scene.store import PermissionError_, SceneStore
 
 DATA_DIR = Path(os.environ.get("MISE_DATA", "data/scenes"))
@@ -42,6 +42,60 @@ class FinishBody(BaseModel):
     kind: str | None = None
     direction_deg: float | None = None
     module_m: float | None = None
+
+
+class LightingBody(BaseModel):
+    preset: Literal["day", "evening", "night", "bright"] | None = None
+    sun_azimuth_deg: float | None = None
+    sun_elevation_deg: float | None = None
+    ambient_intensity: float | None = None
+    lamp_dimmer: float | None = None
+
+
+class TreatmentBody(BaseModel):
+    kind: Literal["none", "blinds", "curtains", "roman_shade"] | None = None
+    color: str | None = None
+    material: Literal["wood", "fabric", "metal"] | None = None
+    openness: float | None = None
+    slat_width_m: float | None = None
+
+
+class FeatureBody(BaseModel):
+    id: str | None = None
+    name: str = ""
+    kind: Literal["bulkhead", "column", "pipe", "shelf", "niche"] = "bulkhead"
+    x: float
+    y: float
+    z: float = 0.0
+    w: float
+    d: float
+    h: float
+    yaw: float = 0.0
+    color: str | None = None
+    space: str | None = None
+
+
+class LightFixtureBody(BaseModel):
+    """Quick-add a real (built-in) or proposed light fixture: ceiling light, recessed can, pendant, sconce, floor or table lamp."""
+    kind: Literal["ceiling_light", "recessed_light", "pendant", "sconce", "floor_lamp", "table_lamp"] = "floor_lamp"
+    name: str | None = None
+    x: float | None = None
+    y: float | None = None
+    z: float | None = None
+    yaw: float = 0.0
+    wall: str | None = None
+    along: float | None = None
+    height_m: float | None = None
+    space: str | None = None
+    support: str | None = None
+    relation: placement.Relation | None = None
+    fixture: bool | None = None
+    intensity_lm: float | None = None
+    color_temp_k: int | None = None
+    aim: Literal["omni", "down", "up", "up_down", "forward"] | None = None
+    beam_deg: float | None = None
+    shade_color: str | None = None
+    enabled: bool = True
 
 
 class MoveBody(BaseModel):
@@ -307,6 +361,8 @@ def create_app(data_dir: Path | None = None, generator=None, listing_fetcher=Non
             "walls": [{**w.model_dump(), "length": round(w.length, 3),
                        "inward_normal": [round(float(v), 4) for v in g.wall_inward_normal(w, s.room)]} for w in s.room.walls],
             "openings": [{**o.model_dump(), "polygon": g.opening_polygon(o, s.room)} for o in s.room.openings],
+            "features": [f.model_dump() for f in s.room.features],
+            "lighting": s.room.lighting.model_dump(),
             "rules": s.rules.model_dump(),
             "splat": versioned(scene_id, splat := (s0.variant(variant).room_splat if variant != MAIN else None) or s0.room.splat),
             "ceiling_splat": versioned(scene_id, c) if splat and (store.scene_dir(scene_id) / (
@@ -380,6 +436,22 @@ def create_app(data_dir: Path | None = None, generator=None, listing_fetcher=Non
         return guard(store.edit_room, scene_id, lambda r: spaces_mod.delete_opening(r, opening_id),
                      actor_of(x_actor), f"delete {opening_id}")
 
+    @app.post("/api/scenes/{scene_id}/features")
+    def add_feature(scene_id: str, body: FeatureBody, x_actor: str | None = Header(None)):
+        from ..scene.models import ArchFeature
+        s = scene_or_404(scene_id)
+        fid = body.id or spaces_mod.slug(body.kind, {f.id for f in s.room.features})
+        feat = ArchFeature(id=fid, **body.model_dump(exclude={"id"}))
+        out = guard(store.edit_room, scene_id, lambda r: spaces_mod.add_feature(r, feat),
+                    actor_of(x_actor), f"add {body.kind} {fid}")
+        return {**out, "feature_id": fid}
+
+    @app.delete("/api/scenes/{scene_id}/features/{feature_id}")
+    def delete_feature(scene_id: str, feature_id: str, x_actor: str | None = Header(None)):
+        scene_or_404(scene_id)
+        return guard(store.edit_room, scene_id, lambda r: spaces_mod.delete_feature(r, feature_id),
+                     actor_of(x_actor), f"delete feature {feature_id}")
+
     @app.delete("/api/scenes/{scene_id}/spaces/{space_id}")
     def delete_space(scene_id: str, space_id: str, x_actor: str | None = Header(None)):
         scene_or_404(scene_id)
@@ -421,13 +493,89 @@ def create_app(data_dir: Path | None = None, generator=None, listing_fetcher=Non
                         "changed": sorted(s.variant(variant).finishes.get(sp.id, {})) if variant != MAIN else []})
         splat = s.room.splat if variant == MAIN else (s.variant(variant).room_splat or s.room.splat)
         return {"spaces": out, "room_splat": splat,
-                "kinds": ["paint", "wood", "tile", "carpet", "block", "popcorn", "stone", "other"]}
+                "kinds": ["paint", "wood", "slats", "tile", "carpet", "block", "popcorn", "stone", "other"]}
 
     @app.post("/api/scenes/{scene_id}/variants/{variant}/finishes")
     def set_finish(scene_id: str, variant: str, body: FinishBody, x_actor: str | None = Header(None)):
         scene_or_404(scene_id)
         return guard(store.set_finish, scene_id, variant, body.space, body.part,
                      body.model_dump(exclude={"space", "part"}), actor=actor_of(x_actor))
+
+    @app.get("/api/scenes/{scene_id}/variants/{variant}/lighting")
+    def get_lighting(scene_id: str, variant: str):
+        s = scene_or_404(scene_id)
+        variant_ok(s, variant)
+        return s.resolve_room(variant).lighting.model_dump()
+
+    @app.post("/api/scenes/{scene_id}/variants/{variant}/lighting")
+    def set_lighting(scene_id: str, variant: str, body: LightingBody, x_actor: str | None = Header(None)):
+        scene_or_404(scene_id)
+        fields = body.model_dump(exclude_none=True)
+        return guard(store.set_lighting, scene_id, variant, fields, actor=actor_of(x_actor))
+
+    @app.post("/api/scenes/{scene_id}/variants/{variant}/lights")
+    def add_light_fixture(scene_id: str, variant: str, body: LightFixtureBody, x_actor: str | None = Header(None)):
+        s = scene_or_404(scene_id)
+        variant_ok(s, variant)
+        presets = {
+            "ceiling_light":  ("Ceiling Light",  Dims(w=0.38, d=0.38, h=0.10), "ceiling", True,  1150.0, 3000, "spot",  "down",    120.0, "#f7f3eb", 0.03),
+            "recessed_light": ("Recessed Light", Dims(w=0.16, d=0.16, h=0.04), "ceiling", True,   680.0, 3000, "spot",  "down",     72.0, "#f5f5f5", 0.01),
+            "pendant":        ("Pendant Light",  Dims(w=0.36, d=0.36, h=0.58), "ceiling", False,  850.0, 2700, "spot",  "down",    115.0, "#f2e6d0", 0.10),
+            "sconce":         ("Wall Sconce",    Dims(w=0.12, d=0.14, h=0.34), "wall",    False,  420.0, 2700, "spot",  "up_down",  82.0, "#e6d8be", 0.17),
+            "floor_lamp":     ("Floor Lamp",     Dims(w=0.38, d=0.38, h=1.62), "floor",   False,  750.0, 2700, "point", "omni",    140.0, "#f4ead5", 1.38),
+            "table_lamp":     ("Table Lamp",     Dims(w=0.26, d=0.26, h=0.46), "floor",   False,  460.0, 2700, "point", "omni",    140.0, "#f4ead5", 0.33),
+        }
+        d_name, d_dims, d_mount, d_fix, d_lm, d_k, d_lkind, d_aim, d_beam, d_col, d_oz = presets[body.kind]
+        lt = LightSpec(
+            enabled=body.enabled,
+            intensity_lm=body.intensity_lm if body.intensity_lm is not None else d_lm,
+            color_temp_k=body.color_temp_k if body.color_temp_k is not None else d_k,
+            kind=d_lkind,
+            mount=d_mount,
+            aim=body.aim or d_aim,
+            beam_deg=body.beam_deg if body.beam_deg is not None else d_beam,
+            offset_z=d_oz,
+            shade_color=body.shade_color or d_col,
+        )
+        sup = body.support or ("ceiling" if d_mount == "ceiling" else (f"wall:{body.wall}" if body.wall else "floor"))
+        obj = SceneObject(
+            id=store.new_object_id(s, body.kind),
+            name=body.name or d_name,
+            category=body.kind,
+            asset_kind="box",
+            dims=d_dims,
+            pose=Pose(x=body.x or 0.0, y=body.y or 0.0, z=body.z or 0.0, yaw=body.yaw),
+            support=sup,
+            source="upload",
+            fixture=body.fixture if body.fixture is not None else d_fix,
+            color=body.shade_color or d_col,
+            light=lt,
+        )
+        objs = {o.id: o for o in s.resolve(variant)}
+        if body.relation:
+            pl = guard(placement.resolve_relation, obj, body.relation, s.room, objs)
+            obj.pose, obj.support = pl.pose, pl.support
+        elif d_mount == "ceiling":
+            rel = placement.Relation(relation="on_ceiling", target=body.space, at=(body.x, body.y) if (body.x is not None and body.y is not None) else None)
+            pl = guard(placement.resolve_relation, obj, rel, s.room, objs)
+            obj.pose, obj.support = pl.pose, pl.support
+        elif d_mount == "wall" and body.wall:
+            rel = placement.Relation(relation="on_wall", target=body.wall, along=body.along, height_m=body.height_m or 1.65)
+            pl = guard(placement.resolve_relation, obj, rel, s.room, objs)
+            obj.pose, obj.support = pl.pose, pl.support
+        elif body.x is None or body.y is None:
+            rel = placement.Relation(relation="center", target=body.space)
+            pl = guard(placement.resolve_relation, obj, rel, s.room, objs)
+            obj.pose = pl.pose
+        res = guard(store.add_object, scene_id, variant, obj, snap=(d_mount == "floor" and not body.relation), actor=actor_of(x_actor))
+        res.update({"name": obj.name, "support": obj.support, "fixture": obj.fixture, "light": lt.model_dump()})
+        return res
+
+    @app.post("/api/scenes/{scene_id}/variants/{variant}/openings/{opening_id}/treatment")
+    def set_treatment(scene_id: str, variant: str, opening_id: str, body: TreatmentBody, x_actor: str | None = Header(None)):
+        scene_or_404(scene_id)
+        fields = body.model_dump(exclude_none=True)
+        return guard(store.set_treatment, scene_id, variant, opening_id, fields, actor=actor_of(x_actor))
 
     @app.get("/api/scenes/{scene_id}/variants/{variant}/objects")
     def list_objects(scene_id: str, variant: str, include_hidden: bool = False, space: str | None = None):
@@ -438,6 +586,8 @@ def create_app(data_dir: Path | None = None, generator=None, listing_fetcher=Non
         objs = s.resolve(variant, include_hidden=include_hidden)
         hidden = set(s.variant(variant).hidden) if variant != MAIN else set()
         out = [{**o.model_dump(), "label": i + 1, "hidden": o.id in hidden, "extent": o.extent().model_dump(),
+                "support_top_height": round(o.support_top_height(), 4),
+                "effective_light": lt.model_dump() if (lt := o.effective_light()) else None,
                 "upright_required": o.upright_required, "space": space_of(s.room, o)} for i, o in enumerate(objs)]
         return [o for o in out if not space or o["space"] == space]
 
@@ -469,7 +619,8 @@ def create_app(data_dir: Path | None = None, generator=None, listing_fetcher=Non
         if body.asset_id:
             a = guard(s.library_asset, body.asset_id)
             obj = SceneObject(id=store.new_object_id(s, a.category), name=a.name, category=a.category, asset=a.asset,
-                              asset_kind=a.asset_kind, asset_transform=a.asset_transform, dims=a.dims, upright_only=a.upright_only,
+                              asset_kind=a.asset_kind, asset_transform=a.asset_transform, dims=a.dims,
+                              surface_height=a.surface_height, light=a.light, upright_only=a.upright_only,
                               source=a.source, product=a.product, anisotropy=a.anisotropy, warnings=list(a.warnings),
                               support=body.support)
         elif body.object:
@@ -533,9 +684,13 @@ def create_app(data_dir: Path | None = None, generator=None, listing_fetcher=Non
                 "violations": [v.model_dump() for v in vs]}
 
     @app.get("/api/scenes/{scene_id}/variants/{variant}/render")
-    def render_png(scene_id: str, variant: str, view: Literal["plan", "eye", "object"] = "plan",
+    def render_png(scene_id: str, variant: str, request: Request,
+                   view: Literal["plan", "eye", "object"] = "plan",
                    object_id: str | None = None, eye: str | None = None, target: str | None = None,
-                   labels_header: bool = True, space: str | None = None, fixtures: bool = True):
+                   labels_header: bool = True, space: str | None = None, fixtures: bool = True,
+                   style: Literal["box", "3d"] = "box",
+                   light: Literal["day", "evening", "night", "bright"] | None = None,
+                   labels: bool = True):
         s = scene_or_404(scene_id)
         variant_ok(s, variant)
         objs = s.resolve(variant)
@@ -544,9 +699,31 @@ def create_app(data_dir: Path | None = None, generator=None, listing_fetcher=Non
         e = tuple(map(float, eye.split(","))) if eye else None
         t = tuple(map(float, target.split(","))) if target else None
         room = s.resolve_room(variant)
-        png, labels = guard(render.render_view, room, objs, view, checks.check_objects(room, objs, s.rules),
-                            object_id, e, t, space)
-        headers = {"X-Label-Map": json.dumps(labels)} if labels_header else {}
+        fallback_note = None
+        if style == "3d":
+            from ..scene.render3d import capture_editor_3d
+            base = str(request.base_url).rstrip("/")
+            if base.startswith("http://testserver"):
+                fallback_note = "testclient"
+            else:
+                try:
+                    png = capture_editor_3d(
+                        base, scene_id, variant, view="plan" if view == "plan" else "eye",
+                        eye=e, target=t, space=space, light=light or room.lighting.preset,
+                        fixtures=fixtures, labels=labels,
+                    )
+                    lmap = render.label_map(objs)
+                    headers = {"X-Render-Style": "3d"}
+                    if labels_header:
+                        headers["X-Label-Map"] = json.dumps(lmap)
+                    return Response(png, media_type="image/png", headers=headers)
+                except Exception as exc:
+                    fallback_note = str(exc)
+        png, lmap = guard(render.render_view, room, objs, view, checks.check_objects(room, objs, s.rules),
+                          object_id, e, t, space)
+        headers = {"X-Render-Style": f"box (fallback: {fallback_note})" if style == "3d" and fallback_note else "box"}
+        if labels_header:
+            headers["X-Label-Map"] = json.dumps(lmap)
         return Response(png, media_type="image/png", headers=headers)
 
     @app.get("/api/scenes/{scene_id}/diff")
@@ -655,6 +832,9 @@ def create_app(data_dir: Path | None = None, generator=None, listing_fetcher=Non
 
 
 def _fetch_bytes(url: str) -> bytes:
+    p = Path(url)
+    if not url.startswith(("http://", "https://")) and p.is_file():
+        return p.read_bytes()
     import httpx
     r = httpx.get(url, follow_redirects=True, timeout=20)
     r.raise_for_status()

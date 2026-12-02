@@ -83,6 +83,7 @@ def main(argv=None) -> None:
     ap.add_argument("--gpu", default="A100,G4,H100,L4",
                     help="GPUs to try in order until one is free (T4, L4, G4, A100, H100)")
     ap.add_argument("--wait", type=float, default=60, help="minutes to keep trying for a free GPU")
+    ap.add_argument("--retry-every", type=float, default=2, help="minutes between tries of the GPU list")
     ap.add_argument("--keep", action="store_true", help="leave the VM running afterwards")
     ap.add_argument("--out", type=Path, help="default: data/scans/learned/NAME (data/scans/splats/NAME with --splat)")
     ap.add_argument("--splat", type=Path, help="train a splat on this solve's frames instead (splat_train.py)")
@@ -93,23 +94,29 @@ def main(argv=None) -> None:
     ap.add_argument("--idol", type=Path, help="product images to 3D splats instead (idol_run.py): a folder with "
                     "images.json ([{name, mode}]) and the images; sends this machine's Hugging Face token")
     ap.add_argument("--finish", type=Path, help="renders to photo-like images instead (photo_finish.py): a folder "
-                    "with images.json ([{name, prompt}]) and the images")
+                    "with images.json ([{name, prompt, light?, reference?}]) and the images")
+    ap.add_argument("--meshify", type=Path, help="object cutouts -> textured PBR GLB meshes (mesh_reconstruct.py): "
+                    "a folder with images.json and RGBA cutouts / RGB images")
+    ap.add_argument("--polish", type=Path, help="low-denoise photographic micro-detail polish on Cycles renders "
+                    "(micro_polish.py): a folder with images.json and PNG/JPG renders")
     ap.add_argument("--labels", type=Path, help="with --splat: segment_frames.py output, to label every Gaussian")
     ap.add_argument("--scene-from", type=Path, help="with --splat: a scan's result.json; train in that scene's frame")
     a, extra = ap.parse_known_args(argv)  # anything else goes to the remote script (--chunk, --steps, ...)
     session = f"mise-{a.name}"
-    kind = "finish" if a.finish else "idol" if a.idol else "renders" if a.render else "splats" if a.splat else "semantic" if a.segment else "learned"
+    kind = ("meshify" if a.meshify else "polish" if a.polish else "finish" if a.finish
+            else "idol" if a.idol else "renders" if a.render else "splats" if a.splat
+            else "semantic" if a.segment else "learned")
     out = a.out or Path("data/scans") / kind / a.name
     script = {"splats": "splat_train.py", "semantic": "segment_frames.py", "learned": "learned_recon.py",
-              "renders": "render_splat.py", "idol": "idol_run.py",
-              "finish": "photo_finish.py"}[kind]
+              "renders": "render_splat.py", "idol": "idol_run.py", "finish": "photo_finish.py",
+              "meshify": "mesh_reconstruct.py", "polish": "micro_polish.py"}[kind]
     if a.render:  # the frames to look from
         cams = json.loads(a.cameras.read_text())
         names = a.names or [cams[i]["name"] for i in [round(k * (len(cams) - 1) / 7) for k in range(8)]]
         a.names = names
 
-    if a.finish:
-        a.idol = a.finish  # packed the same way: images.json, the images (no hints), the token
+    if a.finish or a.meshify or a.polish:
+        a.idol = a.finish or a.meshify or a.polish  # packed the same way: images.json, the images, optional hf_token
     if a.idol:  # no frames: the product images, and the token for Idol's gated encoders
         a.frames = a.idol
         kept = []
@@ -131,8 +138,8 @@ def main(argv=None) -> None:
         if a.idol:
             for j in json.loads((a.idol / "images.json").read_text()):
                 tar.add(a.idol / j["name"], f"in/images/{j['name']}")
-                if j.get("hint"):
-                    tar.add(a.idol / j["hint"], f"in/images/{j['hint']}")
+                for extra_file in {j.get("hint"), j.get("reference")} - {None}:  # Idol's hint; a finish's style photo
+                    tar.add(a.idol / extra_file, f"in/images/{extra_file}")
             tar.add(a.idol / "images.json", "in/images.json")
             tok = Path(os.environ.get("HF_HOME", Path.home() / ".cache" / "huggingface")) / "token"
             if tok.exists():  # to the run's own VM only; idol_run.py moves it into the VM's HF cache
@@ -192,8 +199,9 @@ def main(argv=None) -> None:
         if got_gpu is None:
             if time.time() > deadline:
                 raise SystemExit(f"none of {a.gpu} could be had in {a.wait} min; try again later")
-            print("  no GPU free; trying the list again in 2 min", flush=True)
-            time.sleep(120)
+            print(f"  no GPU free; trying the list again in {a.retry_every:g} min "
+                  f"({time.strftime('%H:%M')})", flush=True)
+            time.sleep(60 * a.retry_every)
     try:
         # in pieces: some Colab regions refuse an upload of ~90 MB in one request (400 Bad Request)
         piece, parts = 40 << 20, []
@@ -270,7 +278,7 @@ print("@@EXIT@@", open("/content/exit_code").read().strip() if os.path.exists("/
             log, _, tail = text.rpartition("@@EXIT@@")
             lines = log.rstrip("\n").splitlines()
             for line in lines[seen:]:
-                if not line.startswith(("  ", "Downloading", "Fetching")) or "[recon]" in line or "[splat]" in line or "[seg]" in line or "[render]" in line or "[idol]" in line or "[finish]" in line or 'File "' in line:
+                if not line.startswith(("  ", "Downloading", "Fetching")) or any(t in line for t in ("[recon]", "[splat]", "[seg]", "[render]", "[idol]", "[finish]", "[mesh-recon]", "[polish]", "[cycles]", 'File "')):
                     print("  " + line[-300:], flush=True)
             seen = len(lines)
             code = int(tail.strip()) if tail.strip() else None

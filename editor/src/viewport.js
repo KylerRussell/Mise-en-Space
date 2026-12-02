@@ -3,29 +3,66 @@ import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { CSS2DRenderer, CSS2DObject } from "three/addons/renderers/CSS2DRenderer.js";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
+import { RectAreaLightUniformsLib } from "three/addons/lights/RectAreaLightUniformsLib.js";
+import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js";
+import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
+import { GTAOPass } from "three/addons/postprocessing/GTAOPass.js";
+import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
+import { WebGLPathTracer, GradientEquirectTexture } from "three-gpu-pathtracer";
 import { SparkRenderer, SplatMesh, SplatEdit, SplatEditSdf } from "@sparkjsdev/spark";
 import { extentOf, footprint, inAny, liveConflicts } from "./geometry.js";
+import { kelvinToColor, pbrProps } from "./pbr.js";
 import { EXTERIOR, doorLeaves, entryDoor, wallPieces } from "./walls3d.js";
 
+RectAreaLightUniformsLib.init();
 THREE.Object3D.DEFAULT_UP.set(0, 0, 1);
 const EYE = 1.6;
 const PALETTE = ["#4e79a7", "#f28e2b", "#59a14f", "#e15759", "#76b7b2", "#edc948", "#b07aa1", "#ff9da7", "#9c755f"];
 
+const LIGHT_PRESETS = {
+  day:     { bg: "#d9d6cf", hemiSky: 0xd6dfec, hemiGround: 0x7a7268, hemi: 0.50, sun: 0.16, sunColor: 0xfff8eb, lamp: 0.20, glass: 0xe6eff7, glassEmissive: 0xd8e6f4, glassEmissiveI: 0.62, exposure: 0.94, env: 0.40, winArea: 4.2, winSpot: 9.0, curtainGlow: 0.72 },
+  bright:  { bg: "#ebe8e1", hemiSky: 0xffffff, hemiGround: 0xb8b0a4, hemi: 0.85, sun: 0.32, sunColor: 0xffffff, lamp: 0.15, glass: 0xeef5fb, glassEmissive: 0xe2eef8, glassEmissiveI: 0.75, exposure: 0.98, env: 0.48, winArea: 5.5, winSpot: 11.0, curtainGlow: 0.82 },
+  evening: { bg: "#141720", hemiSky: 0x3b4a6b, hemiGround: 0x241b15, hemi: 0.18, sun: 0.03, sunColor: 0x6b85b8, lamp: 1.40, glass: 0x0c1322, glassEmissive: 0x09101f, glassEmissiveI: 0.10, exposure: 1.12, env: 0.12, winArea: 0.25, winSpot: 0.20, curtainGlow: 0.03 },
+  night:   { bg: "#090b10", hemiSky: 0x202840, hemiGround: 0x16110e, hemi: 0.08, sun: 0.02, sunColor: 0x455a8a, lamp: 1.55, glass: 0x05080f, glassEmissive: 0x04070d, glassEmissiveI: 0.05, exposure: 1.18, env: 0.06, winArea: 0.06, winSpot: 0.05, curtainGlow: 0.01 },
+};
+
 export class Viewport {
-  constructor(el, { onSelect, onMoveEnd, fileUrl, onFloorPick }) {
+  constructor(el, { onSelect, onMoveEnd, fileUrl, onFloorPick, onPathTraceStatus, capture = false }) {
     this.el = el;
+    this.capture = capture;
     this.onFloorPick = onFloorPick;
+    this.onPathTraceStatus = onPathTraceStatus;
     this.pickMode = null; // { axis: "x" | "y" } while choosing where to split a space
     this.onSelect = onSelect;
     this.onMoveEnd = onMoveEnd;
     this.fileUrl = fileUrl;
-    this.objects = new Map(); // id -> { data, group, box, edges, label }
+    this.objects = new Map(); // id -> { data, group, box, edges, label, light, bulb }
     this.room = null;
     this.flagged = new Set();
     this.mode = "orbit";
+    this.shellMode = "pbr"; // "pbr" (native Three.js PBR meshes) or "splat" (legacy room .ply)
+    this.renderMode = "raster"; // "raster" (60 fps GTAO) or "pathtrace" (progressive WebGLPathTracer)
+    this.pathTracer = null;
+    this._ptDirty = false;
+    this._ptReady = false;
+    this._ptMaxSamples = 128;
+    this._ptLastReported = -1;
+    this._ptRebuildTimer = null;
+    this.lighting = { preset: "day", sun_azimuth_deg: 135, sun_elevation_deg: 42, ambient_intensity: null, lamp_dimmer: 1.0 };
+    this.showLabels = true;
+    this.fixedCamera = false;
+    this.glassMats = [];
+    this.curtainMats = [];
+    this.windowLights = [];
+    this._pendingAssets = [];
 
     this.renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
     this.renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.04;
     el.appendChild(this.renderer.domElement);
     this.labels = new CSS2DRenderer();
     this.labels.domElement.className = "labels";
@@ -33,13 +70,30 @@ export class Viewport {
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(getComputedStyle(document.body).getPropertyValue("--canvas").trim() || "#ece9e2");
+    this._pmremEnv = null;
+    this._ptEnv = null;
+    try {
+      const pmrem = new THREE.PMREMGenerator(this.renderer);
+      this._pmremEnv = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+      this.scene.environment = this._pmremEnv;
+      this.scene.environmentIntensity = 0.6;
+      pmrem.dispose();
+    } catch { /* fallback if headless context lacks PMREM support */ }
     this.spark = new SparkRenderer({ renderer: this.renderer });
+    this.spark.onAfterRender = () => this.renderer.resetState();
     this.scene.add(this.spark);
-    // soft, even interior light (physical intensities: ~pi gives surfaces their own color)
-    this.scene.add(new THREE.HemisphereLight(0xffffff, 0xd9d2c5, 3.0));
-    const sun = new THREE.DirectionalLight(0xffffff, 1.0);
-    sun.position.set(3, -2, 6);
-    this.scene.add(sun);
+    this.hemi = new THREE.HemisphereLight(0xffffff, 0xd9d2c5, 1.9);
+    this.scene.add(this.hemi);
+    this.sun = new THREE.DirectionalLight(0xfff8eb, 1.4);
+    this.sun.position.set(4, -3, 7);
+    this.sun.castShadow = true;
+    this.sun.shadow.mapSize.set(2048, 2048);
+    this.sun.shadow.camera.near = 0.5;
+    this.sun.shadow.camera.far = 35;
+    const sc = 10;
+    Object.assign(this.sun.shadow.camera, { left: -sc, right: sc, top: sc, bottom: -sc });
+    this.sun.shadow.bias = -0.0005;
+    this.scene.add(this.sun, this.sun.target);
 
     this.persp = new THREE.PerspectiveCamera(60, 1, 0.02, 200);
     this.persp.position.set(-2, -3, 4);
@@ -49,6 +103,11 @@ export class Viewport {
     this.camera = this.persp;
     this.controls = new OrbitControls(this.persp, this.renderer.domElement);
     this.controls.enableDamping = true;
+    this.controls.addEventListener("change", () => {
+      if (this.renderMode === "pathtrace" && this.pathTracer && this._ptReady) {
+        this.pathTracer.updateCamera();
+      }
+    });
 
     this.roomGroup = new THREE.Group();
     this.objGroup = new THREE.Group();
@@ -59,6 +118,40 @@ export class Viewport {
     this.drag = null;
     this.walk = { yaw: 0, pitch: 0, keys: new Set(), locked: false };
     this.gltf = new GLTFLoader();
+
+    // Post-processing pipeline: Ground Truth Ambient Occlusion (GTAO) + ACES Filmic output
+    this.composer = null;
+    this.gtaoPass = null;
+    try {
+      const w0 = Math.max(1, el.clientWidth || 1280);
+      const h0 = Math.max(1, el.clientHeight || 720);
+      this.composer = new EffectComposer(this.renderer);
+      this.renderPass = new RenderPass(this.scene, this.persp);
+      this.gtaoPass = new GTAOPass(this.scene, this.persp, w0, h0);
+      this.gtaoPass.output = GTAOPass.OUTPUT.Default;
+      this.gtaoPass.blendIntensity = 0.78;
+      this.gtaoPass.updateGtaoMaterial({
+        radius: 0.42,
+        distanceExponent: 1.7,
+        thickness: 1.1,
+        scale: 1.2,
+        samples: 16,
+      });
+      this.gtaoPass.updatePdMaterial({
+        lumaPhi: 10,
+        depthPhi: 2,
+        normalPhi: 3,
+        radius: 4,
+        rings: 2,
+        samples: 16,
+      });
+      this.outputPass = new OutputPass();
+      this.composer.addPass(this.renderPass);
+      this.composer.addPass(this.gtaoPass);
+      this.composer.addPass(this.outputPass);
+    } catch {
+      this.composer = null;
+    }
 
     const dom = this.renderer.domElement;
     dom.addEventListener("pointerdown", (e) => this._down(e));
@@ -76,16 +169,286 @@ export class Viewport {
     new ResizeObserver(() => this.resize()).observe(el);
     this.resize();
     this.timer = new THREE.Timer();
-    this.renderer.setAnimationLoop(() => this._tick());
+    if (!this.capture) {
+      this.renderer.setAnimationLoop(() => this._tick());
+    }
   }
 
   resize() {
     const w = this.el.clientWidth || 1, h = this.el.clientHeight || 1;
     this.renderer.setSize(w, h);
+    if (this.composer) this.composer.setSize(w, h);
     this.labels.setSize(w, h);
     this.persp.aspect = w / h;
     this.persp.updateProjectionMatrix();
+    if (this.pathTracer && this._ptReady) this.pathTracer.updateCamera();
     this._fitOrtho();
+  }
+
+  setShellMode(mode) {
+    this.shellMode = mode === "splat" ? "splat" : "pbr";
+    if (this.shellMode === "splat" && this.renderMode === "pathtrace") this.setRenderMode("raster");
+    if (this.room && this.sceneId) this.setRoom(this.sceneId, this.room);
+  }
+
+  /** Switch between fast 60 fps PBR+GTAO rasterization and progressive GPU path-tracing. */
+  setRenderMode(mode, { maxSamples = 128, renderScale = 1.0 } = {}) {
+    const next = mode === "pathtrace" ? "pathtrace" : "raster";
+    this.renderMode = next;
+    this._ptMaxSamples = maxSamples;
+    if (next === "raster") {
+      this._restoreSceneAfterPathTrace();
+      this.onPathTraceStatus?.({ active: false, samples: 0, maxSamples });
+      return;
+    }
+    if (this.shellMode === "splat") this.setShellMode("pbr");
+    if (!this.pathTracer) {
+      const pt = new WebGLPathTracer(this.renderer);
+      pt.bounces = 5;
+      pt.transmissiveBounces = 4;
+      pt.filterGlossyFactor = 0.5;
+      pt.multipleImportanceSampling = true;
+      pt.renderDelay = this.capture ? 0 : 140;
+      pt.minSamples = this.capture ? 1 : 3;
+      pt.fadeDuration = this.capture ? 0 : 320;
+      pt.renderScale = renderScale;
+      pt.textureSize.set(1024, 1024);
+      pt.rasterizeSceneCallback = (scene, camera) => {
+        if (this.composer && camera === this.persp) {
+          this.renderPass.camera = camera;
+          if (this.gtaoPass) this.gtaoPass.camera = camera;
+          this.composer.render();
+        } else {
+          this.renderer.render(scene, camera);
+        }
+      };
+      this.pathTracer = pt;
+    } else {
+      this.pathTracer.renderScale = renderScale;
+    }
+    this._markPathTracerDirty(true);
+  }
+
+  _markPathTracerDirty(immediate = false) {
+    if (this.renderMode !== "pathtrace") return;
+    this._ptDirty = true;
+    this._ptLastReported = -1;
+    clearTimeout(this._ptRebuildTimer);
+    if (immediate) {
+      this._rebuildPathTracer();
+    } else {
+      this._ptRebuildTimer = setTimeout(() => this._rebuildPathTracer(), 180);
+    }
+  }
+
+  _prepareSceneForPathTrace() {
+    // Hide non-triangle Spark splat objects and raster-only shadow spotlights (RectAreaLight handles physical window light!)
+    if (this.spark) this.spark.visible = false;
+    if (this.splitLine) this.splitLine.visible = false;
+    this._ptHidden = [];
+    this.objGroup.traverse((n) => {
+      if (n instanceof SplatMesh && n.visible) {
+        n.visible = false;
+        this._ptHidden.push(n);
+      }
+    });
+    const p = LIGHT_PRESETS[this.lighting.preset] || LIGHT_PRESETS.day;
+    const isDark = this.lighting.preset === "evening" || this.lighting.preset === "night";
+    for (const wl of this.windowLights) {
+      if (wl.isSpotLight) wl.visible = false;
+      else if (wl.isRectAreaLight) wl.intensity = isDark ? 0.3 : (p.winArea ?? 4.2) * 2.4;
+    }
+    // Make sheer curtains glow as a physically bright backlit softbox in path-tracing
+    for (const cm of this.curtainMats) {
+      cm.emissiveIntensity = isDark ? 0.04 : 2.8;
+    }
+    // WebGLPathTracer requires an Equirectangular environment texture (not PMREM CubeUV)
+    if (!this._ptEnv) {
+      this._ptEnv = new GradientEquirectTexture();
+      this._ptEnv.mapping = THREE.EquirectangularReflectionMapping;
+    }
+    this._ptEnv.topColor.set(isDark ? 0x0a1020 : 0xdce6f5);
+    this._ptEnv.bottomColor.set(isDark ? 0x09080c : 0x7b756b);
+    this._ptEnv.update();
+    this.scene.environment = this._ptEnv;
+    this.sun.intensity = isDark ? 0.01 : 0.06;
+    if ("environmentIntensity" in this.scene) this.scene.environmentIntensity = isDark ? 0.08 : 0.55;
+    this._syncLampLights();
+  }
+
+  _restoreSceneAfterPathTrace() {
+    if (this.spark) this.spark.visible = true;
+    if (this._ptHidden) {
+      for (const n of this._ptHidden) n.visible = true;
+      this._ptHidden = [];
+    }
+    if (this._pmremEnv) this.scene.environment = this._pmremEnv;
+    this.applyLighting(this.lighting);
+  }
+
+  _rebuildPathTracer() {
+    if (this.renderMode !== "pathtrace" || !this.pathTracer || this.camera !== this.persp) return;
+    this._ptDirty = false;
+    this.onPathTraceStatus?.({ active: true, building: true, samples: 0, maxSamples: this._ptMaxSamples });
+    this._syncVisibilityForMode();
+    this._prepareSceneForPathTrace();
+    this.scene.updateMatrixWorld(true);
+    this.persp.updateMatrixWorld(true);
+    try {
+      this.pathTracer.setScene(this.scene, this.persp);
+      this.pathTracer.reset();
+      this._ptReady = true;
+      this.onPathTraceStatus?.({ active: true, building: false, samples: 0, maxSamples: this._ptMaxSamples });
+    } catch (err) {
+      console.error("[pathtrace] BVH build failed, falling back to raster:", err);
+      this._ptReady = false;
+      this.setRenderMode("raster");
+    }
+  }
+
+  /** Deterministically accumulate N path-traced samples (for headless captures or snapshotting). */
+  async renderPathTraceSamples(n = 20, { renderScale = 0.85, maxMs = 45000 } = {}) {
+    this.setRenderMode("pathtrace", { maxSamples: n, renderScale });
+    this._rebuildPathTracer();
+    if (!this._ptReady || !this.pathTracer) {
+      this.freezeFrame();
+      return 0;
+    }
+    const deadline = Date.now() + maxMs;
+    this.pathTracer.rasterizeScene = false;
+    this.pathTracer.pausePathTracing = false;
+    const gl = this.renderer.getContext();
+    while (this.pathTracer.samples < n && Date.now() < deadline) {
+      this.pathTracer.renderSample();
+      gl.finish(); // ensure SwiftShader completes each sample before checking deadline
+      await new Promise((r) => setTimeout(r, 0));
+    }
+    this.labels.render(this.scene, this.camera);
+    this.renderer.setAnimationLoop(null);
+    return Math.floor(this.pathTracer.samples);
+  }
+
+  applyLighting(lighting) {
+    this.lighting = { ...this.lighting, ...(lighting || {}) };
+    const p = LIGHT_PRESETS[this.lighting.preset] || LIGHT_PRESETS.day;
+    this.scene.background = new THREE.Color(p.bg);
+    this.hemi.color.setHex(p.hemiSky);
+    this.hemi.groundColor.setHex(p.hemiGround);
+    this.hemi.intensity = this.lighting.ambient_intensity ?? p.hemi;
+    this.sun.color.setHex(p.sunColor);
+    this.sun.intensity = p.sun;
+    const az = ((this.lighting.sun_azimuth_deg ?? 135) * Math.PI) / 180;
+    const el = ((this.lighting.sun_elevation_deg ?? 42) * Math.PI) / 180;
+    const cx = this.homeBounds ? (this.homeBounds.minX + this.homeBounds.maxX) / 2 : 0;
+    const cy = this.homeBounds ? (this.homeBounds.minY + this.homeBounds.maxY) / 2 : 0;
+    const R = 14;
+    this.sun.position.set(cx + R * Math.cos(el) * Math.cos(az), cy + R * Math.cos(el) * Math.sin(az), Math.max(1.5, R * Math.sin(el)));
+    this.sun.target.position.set(cx, cy, 0);
+    this.renderer.toneMappingExposure = p.exposure;
+    if ("environmentIntensity" in this.scene) this.scene.environmentIntensity = p.env ?? 0.55;
+    for (const gm of this.glassMats) {
+      gm.color.setHex(p.glass);
+      gm.emissive.setHex(p.glassEmissive);
+      gm.emissiveIntensity = p.glassEmissiveI;
+    }
+    for (const cm of this.curtainMats) {
+      cm.emissiveIntensity = p.curtainGlow ?? 0.55;
+    }
+    for (const wl of this.windowLights) {
+      if (wl.isRectAreaLight) wl.intensity = p.winArea ?? 5.5;
+      else if (wl.isSpotLight) {
+        wl.intensity = p.winSpot ?? 10.0;
+        wl.visible = wl.intensity > 0.1;
+        wl.castShadow = wl.intensity >= 1.5;
+      }
+    }
+    this._syncLampLights();
+    if (this.renderMode === "pathtrace" && this._ptReady) this._markPathTracerDirty();
+  }
+
+  _syncLampLights() {
+    const p = LIGHT_PRESETS[this.lighting.preset] || LIGHT_PRESETS.day;
+    const dimmer = this.lighting.lamp_dimmer ?? 1.0;
+    const isPT = this.renderMode === "pathtrace";
+    // Cap shadow-casting fixture lights to 2 brightest enabled fixtures so WebGL never exceeds MAX_TEXTURE_IMAGE_UNITS (16)
+    const shadowCandidates = [];
+    for (const rec of this.objects.values()) {
+      const lt = rec.data.effective_light;
+      if (!lt || (!rec.lights?.length && !rec.lampLight)) continue;
+      const on = !!lt.enabled;
+      const lm = lt.intensity_lm ?? 450;
+      const col = kelvinToColor(lt.color_temp_k ?? 2700);
+      // Ceiling fixtures stay gently visible in Day mode too if enabled; evening/night bring full warm output
+      const presetMult = lt.mount === "ceiling"
+        ? (this.lighting.preset === "day" ? 0.55 : p.lamp)
+        : p.lamp;
+      const baseIntensity = on ? (lm / 105) * presetMult * dimmer * (isPT ? 1.65 : 1.0) : 0;
+      for (const entry of rec.lights || []) {
+        entry.light.intensity = baseIntensity * (entry.weight ?? 1.0);
+        entry.light.color.copy(col);
+        entry.light.visible = on && entry.light.intensity > 0.01;
+        entry.light.castShadow = false;
+        if (entry.canShadow && entry.light.visible) {
+          shadowCandidates.push({ light: entry.light, score: lm * (entry.weight ?? 1.0) });
+        }
+      }
+      for (const em of rec.emissiveMats || []) {
+        em.emissive.copy(col);
+        em.emissiveIntensity = on ? Math.min(4.5, Math.max(0.35, (lm / 320) * (isPT ? 2.4 : 1.15) * dimmer)) : 0.0;
+      }
+      if (rec.lampBulb) {
+        rec.lampBulb.visible = on && baseIntensity > 0.01;
+        rec.lampBulb.material.color.copy(col);
+      }
+    }
+    shadowCandidates.sort((a, b) => b.score - a.score);
+    for (let i = 0; i < Math.min(2, shadowCandidates.length); i++) {
+      shadowCandidates[i].light.castShadow = true;
+    }
+  }
+
+  /** Wait until all queued SplatMesh / GLB loads finish and render final frames cleanly. */
+  async waitUntilReady(timeoutMs = 20000) {
+    const deadline = Date.now() + timeoutMs;
+    while (this._pendingAssets.length && Date.now() < deadline) {
+      const batch = this._pendingAssets.splice(0);
+      await Promise.race([
+        Promise.allSettled(batch),
+        new Promise((r) => setTimeout(r, Math.max(50, deadline - Date.now()))),
+      ]);
+    }
+    this.scene.updateMatrixWorld(true);
+    this.camera.updateMatrixWorld(true);
+    // On hardware WebGL, await Spark's splat sort; on CPU SwiftShader, skip blocking sort on multi-million-Gaussian splats
+    const gl = this.renderer.getContext();
+    const dbg = gl.getExtension("WEBGL_debug_renderer_info");
+    const rendererName = dbg ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || "") : "";
+    const isSwiftShader = /swiftshader/i.test(rendererName);
+    if (!isSwiftShader && this.spark?.update) {
+      await Promise.race([
+        this.spark.update({ scene: this.scene, camera: this.camera }),
+        new Promise((r) => setTimeout(r, Math.max(500, deadline - Date.now()))),
+      ]);
+    }
+    this._tick();
+  }
+
+  /** Render one clean frame and pause the continuous loop (prevents CPU SwiftShader from starving headless screenshots). */
+  freezeFrame() {
+    this._tick();
+    this.renderer.setAnimationLoop(null);
+  }
+
+  /** Point the perspective camera at an exact (eye, target) for headless 3D captures. */
+  setCaptureCamera(eye, target, { showLabels = false } = {}) {
+    this.fixedCamera = true;
+    this.showLabels = showLabels;
+    this.mode = "walk"; // render ceilings & full walls, no orbit cutaway
+    this.camera = this.persp;
+    this.controls.enabled = false;
+    this.persp.position.set(eye[0], eye[1], eye[2]);
+    this.persp.lookAt(target[0], target[1], target[2]);
+    this.persp.updateProjectionMatrix();
   }
 
   // ---- room -------------------------------------------------------------------
@@ -95,18 +458,23 @@ export class Viewport {
     this.roomGroup.traverse((o) => { if (o.isCSS2DObject) o.element.remove(); });
     this.roomGroup.clear();
     this.outlineEdit = null;
+    this.glassMats = [];
+    this.curtainMats = [];
+    this.windowLights = [];
+    const useSplat = this.shellMode === "splat" && !!room.splat;
     const polys = room.floor_polygons || [room.floor_polygon];
     this.polys = polys;
     this.floors = [];
     this.wallMeshes = [];
     const spaces = room.spaces || [];
     const finishOf = (id) => (spaces.find((s) => s.id === id) || {}).finish || {};
-    // floors: one per space, in its finish (texture UVs are meters: the shape is in world x, y)
+    // floors: one per space, in its PBR finish (texture UVs are meters: the shape is in world x, y)
     const floorShapes = spaces.length ? spaces.map((s) => [s.polygon, s.finish?.floor]) : polys.map((p) => [p, null]);
     for (const [poly, surf] of floorShapes) {
       const shape = new THREE.Shape(poly.map(([x, y]) => new THREE.Vector2(x, y)));
-      const floor = new THREE.Mesh(new THREE.ShapeGeometry(shape), this._surface(surf, "#d8ccb6", { transparent: !!room.splat, opacity: room.splat ? 0 : 1 }));
+      const floor = new THREE.Mesh(new THREE.ShapeGeometry(shape), this._surface(surf, "#d8ccb6", { transparent: useSplat, opacity: useSplat ? 0 : 1 }));
       floor.name = "floor";
+      floor.receiveShadow = true;
       this.roomGroup.add(floor);
       this.floors.push(floor);
       // space outline, dashed: it reads as a zone line wherever no wall covers it
@@ -126,22 +494,25 @@ export class Viewport {
         tag.userData.notWalk = true;
         this.roomGroup.add(tag);
       }
-      // ceilings, seen only when you walk around inside
-      for (const sp of spaces) {
-        const shape = new THREE.Shape(sp.polygon.map(([x, y]) => new THREE.Vector2(x, y)));
-        const ceil = new THREE.Mesh(new THREE.ShapeGeometry(shape), this._surface(sp.finish?.ceiling, "#f2f0eb", { side: THREE.DoubleSide }));
-        ceil.position.z = sp.ceiling || room.ceiling_height;
-        ceil.userData.walkOnly = true;
-        this.roomGroup.add(ceil);
-      }
     }
-    // solid walls with the openings cut through, in each space's wall finish
+    // ceilings for every space (single or multi-room), visible in walk / eye capture views
+    const ceilShapes = spaces.length ? spaces.map((s) => [s.polygon, s.finish?.ceiling, s.ceiling || room.ceiling_height]) : polys.map((p) => [p, null, room.ceiling_height]);
+    for (const [poly, surf, H] of ceilShapes) {
+      const shape = new THREE.Shape(poly.map(([x, y]) => new THREE.Vector2(x, y)));
+      const ceil = new THREE.Mesh(new THREE.ShapeGeometry(shape), this._surface(surf, "#f2f0eb", { side: THREE.DoubleSide }));
+      ceil.position.z = H;
+      ceil.receiveShadow = true;
+      ceil.userData.walkOnly = true;
+      if (!useSplat) this.roomGroup.add(ceil);
+    }
+    // solid walls with openings cut through, respecting per-wall overrides (block, slat accent wall, paint)
     const wallMats = new Map();
-    const matsFor = (spaceId, fullHeight) => {
-      // the cut top of a full-height wall reads dark from above (as on a plan); door heads and sills show the finish
-      const key = `${spaceId}|${fullHeight}`;
+    const matsFor = (spaceId, wallId, fullHeight) => {
+      const fin = finishOf(spaceId);
+      const wallSurf = fin.wall_overrides?.[wallId] || fin.walls;
+      const key = `${spaceId}|${wallId}|${fullHeight}`;
       if (!wallMats.has(key)) {
-        const face = this._surface(finishOf(spaceId).walls, "#f4f1ea");
+        const face = this._surface(wallSurf, "#ece8e0", { isWall: true });
         const top = fullHeight ? new THREE.MeshStandardMaterial({ color: 0x6b665e, roughness: 1 }) : face;
         const solid = [face, face, face, face, top, face];
         const faded = solid.map((m) => Object.assign(m.clone(), { transparent: true, opacity: 0.12, depthWrite: false }));
@@ -149,7 +520,10 @@ export class Viewport {
       }
       return wallMats.get(key);
     };
-    const trim = new THREE.MeshStandardMaterial({ color: 0xe8e5de, roughness: 0.6 });
+    const trimMatFor = (spaceId) => {
+      const fin = finishOf(spaceId);
+      return new THREE.MeshStandardMaterial({ color: fin.trim?.color || "#e8e5de", roughness: 0.55 });
+    };
     for (const pc of wallPieces(room)) {
       const len = pc.s1 - pc.s0, h = pc.z1 - pc.z0;
       if (len < 0.005 || h < 0.005) continue;
@@ -162,23 +536,27 @@ export class Viewport {
           uv.setXY(k, uv.getX(k) * du + off[0], uv.getY(k) * dv + off[1]);
         }
       });
-      const mats = matsFor(pc.space, pc.z1 >= (room.walls.find((w) => w.id === pc.wall)?.height || room.ceiling_height) - 1e-3);
-      const mesh = new THREE.Mesh(geo, room.splat ? mats.faded : mats.solid);
+      const mats = matsFor(pc.space, pc.wall, pc.z1 >= (room.walls.find((w) => w.id === pc.wall)?.height || room.ceiling_height) - 1e-3);
+      const mesh = new THREE.Mesh(geo, useSplat ? mats.faded : mats.solid);
       const mid = (pc.s0 + pc.s1) / 2;
       const cx = pc.a[0] + pc.u[0] * mid - pc.n[0] * pc.thick / 2, cy = pc.a[1] + pc.u[1] * mid - pc.n[1] * pc.thick / 2;
       mesh.position.set(cx, cy, (pc.z0 + pc.z1) / 2);
       mesh.rotation.z = Math.atan2(pc.u[1], pc.u[0]);
+      mesh.castShadow = !useSplat;
+      mesh.receiveShadow = !useSplat;
       mesh.userData.wall = { out: [-pc.n[0], -pc.n[1]], c: [cx, cy], mats };
       mesh.userData.notPlan = pc.z0 > 1e-3; // plans are cut below door height: openings show as gaps
       this.roomGroup.add(mesh);
       this.wallMeshes.push(mesh);
       // baseboard along the room-side face
       const b0 = Math.max(pc.s0, 0), b1 = Math.min(pc.s1, pc.wallLen);
-      if (pc.z0 < 1e-3 && b1 - b0 > 0.02 && !room.splat) {
-        const bb = new THREE.Mesh(new THREE.BoxGeometry(b1 - b0, 0.012, 0.09), trim);
+      const bbH = finishOf(pc.space).baseboard_m || 0.095;
+      if (pc.z0 < 1e-3 && b1 - b0 > 0.02 && !useSplat) {
+        const bb = new THREE.Mesh(new THREE.BoxGeometry(b1 - b0, 0.014, bbH), trimMatFor(pc.space));
         const bm = (b0 + b1) / 2;
-        bb.position.set(pc.a[0] + pc.u[0] * bm + pc.n[0] * 0.006, pc.a[1] + pc.u[1] * bm + pc.n[1] * 0.006, 0.045);
+        bb.position.set(pc.a[0] + pc.u[0] * bm + pc.n[0] * 0.007, pc.a[1] + pc.u[1] * bm + pc.n[1] * 0.007, bbH / 2);
         bb.rotation.z = mesh.rotation.z;
+        bb.receiveShadow = true;
         bb.userData.notPlan = true;
         this.roomGroup.add(bb);
       }
@@ -201,6 +579,8 @@ export class Viewport {
         new THREE.MeshStandardMaterial({ color: lf.kind === "slide" ? 0x5d5953 : 0xeceae4, roughness: 0.55 }));
       leaf.position.set(lf.cx, lf.cy, lf.height / 2);
       leaf.rotation.z = lf.angle;
+      leaf.castShadow = true;
+      leaf.receiveShadow = true;
       leaf.userData.notPlan = true;
       this.roomGroup.add(leaf);
     }
@@ -209,7 +589,7 @@ export class Viewport {
       const pts = op.polygon.map(([x, y, z]) => new THREE.Vector3(x, y, z));
       const color = op.kind === "window" ? 0x3c82c8 : 0xb46e28;
       const loop = new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints(pts), new THREE.LineBasicMaterial({ color }));
-      loop.userData.planOnly = op.kind !== "window";
+      loop.userData.planOnly = true;
       this.roomGroup.add(loop);
       const base = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(pts[0].x, pts[0].y, 0.004), new THREE.Vector3(pts[1].x, pts[1].y, 0.004)]),
         new THREE.LineBasicMaterial({ color, linewidth: 3 }));
@@ -219,8 +599,11 @@ export class Viewport {
       tag.position.set((pts[0].x + pts[1].x) / 2, (pts[0].y + pts[1].y) / 2, op.kind === "window" ? op.top : 0.05);
       tag.userData.planOnly = true;
       this.roomGroup.add(tag);
-      if (op.kind === "door") {
-        const w = room.walls.find((x) => x.id === op.wall) || {};
+      const w = room.walls.find((x) => x.id === op.wall);
+      if (w && !useSplat) {
+        this._buildOpening3D(op, w, trimMatFor(w.space));
+      }
+      if (op.kind === "door" && w) {
         const n = w.inward_normal || [0, 0];
         const [x0, y0] = [pts[0].x, pts[0].y], [x1, y1] = [pts[1].x, pts[1].y], d = 0.4;
         // into the next room, or (outside doors) only across the wall's thickness
@@ -232,14 +615,28 @@ export class Viewport {
         const sill = new THREE.Mesh(new THREE.ShapeGeometry(new THREE.Shape(rect.map(([x, y]) => new THREE.Vector2(x, y)))),
           this._surface(finishOf(w.space).floor, "#d8ccb6"));
         sill.position.z = -0.002;
+        sill.receiveShadow = true;
         this.roomGroup.add(sill);
       }
     }
+    // Architectural features (bulkheads, columns, pipes, built-in shelves)
+    for (const f of room.features || []) {
+      const mat = new THREE.MeshStandardMaterial({ color: f.color || (f.kind === "pipe" ? "#55585e" : "#e2dfd8"), roughness: f.kind === "pipe" ? 0.4 : 0.85, metalness: f.kind === "pipe" ? 0.6 : 0.0 });
+      const geo = f.kind === "pipe" ? new THREE.CylinderGeometry(Math.min(f.w, f.d) / 2, Math.min(f.w, f.d) / 2, f.h, 16) : new THREE.BoxGeometry(f.w, f.d, f.h);
+      if (f.kind === "pipe") geo.rotateX(Math.PI / 2);
+      const m = new THREE.Mesh(geo, mat);
+      m.position.set(f.x, f.y, f.z + f.h / 2);
+      m.rotation.z = ((f.yaw || 0) * Math.PI) / 180;
+      m.castShadow = true;
+      m.receiveShadow = true;
+      m.userData.notPlan = f.z > 1.2;
+      this.roomGroup.add(m);
+    }
     this.wallCuts = [];
-    if (room.splat) {
+    if (useSplat) {
       const splat = new SplatMesh({ url: this.fileUrl(sceneId, room.splat) });
-      // dollhouse for the splat: from outside, a wall between you and its room is cut away (a box per
-      // wall that sets its Gaussians' opacity to 0; Gaussians show from both sides, so fading won't do)
+      if (splat.initialized) this._pendingAssets.push(splat.initialized);
+      // dollhouse for the splat: from outside, a wall between you and its room is cut away
       const edit = new SplatEdit({ rgbaBlendMode: "multiply" });
       for (const w of room.walls || []) {
         const [ax, ay] = w.a, [bx, by] = w.b;
@@ -257,11 +654,12 @@ export class Viewport {
       }
       splat.add(edit);
       this.roomGroup.add(splat);
-    }
-    if (room.ceiling_splat) {  // ceilings only when walking through: from above they'd hide the rooms
-      const ceil = new SplatMesh({ url: this.fileUrl(sceneId, room.ceiling_splat) });
-      ceil.userData.walkOnly = true;
-      this.roomGroup.add(ceil);
+      if (room.ceiling_splat) {  // ceilings only when walking through: from above they'd hide the rooms
+        const ceil = new SplatMesh({ url: this.fileUrl(sceneId, room.ceiling_splat) });
+        if (ceil.initialized) this._pendingAssets.push(ceil.initialized);
+        ceil.userData.walkOnly = true;
+        this.roomGroup.add(ceil);
+      }
     }
     const [[minX, minY], [maxX, maxY]] = [room.bounds.min, room.bounds.max];
     this.bounds = { minX, maxX, minY, maxY };
@@ -278,6 +676,158 @@ export class Viewport {
     }
     this.walkPos = new THREE.Vector3(cx, cy, EYE);
     this._fitOrtho();
+    this.applyLighting(room.lighting);
+  }
+
+  /** Casings, closed door leaves, window glass + mullions, and blinds/curtains/shades. */
+  _buildOpening3D(op, w, trimMat) {
+    const dx = w.b[0] - w.a[0], dy = w.b[1] - w.a[1], len = Math.hypot(dx, dy) || 1;
+    const ux = dx / len, uy = dy / len;
+    const [nx, ny] = w.inward_normal || [0, 0];
+    const cx = w.a[0] + ux * op.center, cy = w.a[1] + uy * op.center;
+    const g = new THREE.Group();
+    g.position.set(cx, cy, 0);
+    g.rotation.z = Math.atan2(uy, ux);
+    g.userData.notPlan = true;
+    const cw = 0.065, ct = 0.018;
+    const h = op.top - op.bottom;
+    const zMid = (op.bottom + op.top) / 2;
+    // Left, right, and head casings on the room face (+local y is inward normal? check sign)
+    const cross = ux * ny - uy * nx;
+    const inY = cross >= 0 ? 1 : -1;
+    const casingParts = [
+      [op.width + 2 * cw, ct, cw, 0, inY * ct / 2, op.top + cw / 2],
+      [cw, ct, h, -op.width / 2 - cw / 2, inY * ct / 2, zMid],
+      [cw, ct, h, op.width / 2 + cw / 2, inY * ct / 2, zMid],
+    ];
+    if (op.kind === "window") {
+      casingParts.push([op.width + 2 * cw, ct + 0.025, 0.035, 0, inY * (ct + 0.025) / 2, op.bottom - 0.017]);
+    }
+    for (const [bw, bd, bh, px, py, pz] of casingParts) {
+      const m = new THREE.Mesh(new THREE.BoxGeometry(bw, bd, bh), trimMat);
+      m.position.set(px, py, pz);
+      m.receiveShadow = true;
+      g.add(m);
+    }
+    if (op.kind === "window") {
+      const gm = new THREE.MeshStandardMaterial({ color: 0xe6eff7, emissive: 0xd8e6f4, emissiveIntensity: 0.65, roughness: 0.12, metalness: 0.05 });
+      this.glassMats.push(gm);
+      const pane = new THREE.Mesh(new THREE.BoxGeometry(op.width - 0.02, 0.012, h - 0.02), gm);
+      pane.position.set(0, -inY * 0.035, zMid);
+      g.add(pane);
+      // Center mullion for wide windows
+      if (op.width > 1.0) {
+        const mul = new THREE.Mesh(new THREE.BoxGeometry(0.035, 0.025, h), trimMat);
+        mul.position.set(0, -inY * 0.025, zMid);
+        g.add(mul);
+      }
+      // Physical window portal RectAreaLight (softbox daylight gradient + grazing Fresnel floor reflection!)
+      const p = LIGHT_PRESETS[this.lighting.preset] || LIGHT_PRESETS.day;
+      const area = new THREE.RectAreaLight(0xf6f9ff, p.winArea ?? 5.8, op.width * 1.04, h * 1.04);
+      area.position.set(0, inY * 0.12, zMid);
+      area.lookAt(0, inY * 2.5, zMid - 0.35);
+      g.add(area);
+      this.windowLights.push(area);
+      // Directional shadow-casting key light streaming inward through the window
+      const spot = new THREE.SpotLight(0xfffaf2, p.winSpot ?? 11.5, 11.0, Math.PI * 0.44, 0.78, 1.3);
+      spot.position.set(0, inY * 0.18, op.top - 0.08);
+      spot.target.position.set(0, inY * 3.4, 0.25);
+      spot.castShadow = true;
+      spot.shadow.mapSize.set(2048, 2048);
+      spot.shadow.bias = -0.0004;
+      spot.shadow.normalBias = 0.025;
+      spot.shadow.radius = 4;
+      spot.visible = spot.intensity > 0.1;
+      g.add(spot, spot.target);
+      this.windowLights.push(spot);
+    } else if (op.leaf) {
+      const leafMat = new THREE.MeshStandardMaterial({ color: op.color || "#e6e2da", roughness: 0.65 });
+      const leaf = new THREE.Mesh(new THREE.BoxGeometry(op.width - 0.02, 0.035, h - 0.01), leafMat);
+      leaf.position.set(0, -inY * 0.03, zMid);
+      leaf.receiveShadow = true;
+      g.add(leaf);
+    }
+    // Window treatments: blinds, curtains, roman shade
+    const tr = op.treatment;
+    if (tr && tr.kind !== "none") {
+      const trMat = new THREE.MeshStandardMaterial({
+        color: tr.color || (tr.material === "wood" ? "#6d482d" : "#dcd6cc"),
+        roughness: tr.material === "metal" ? 0.35 : tr.material === "wood" ? 0.55 : 0.92,
+        metalness: tr.material === "metal" ? 0.6 : 0.0,
+      });
+      const open = Math.max(0, Math.min(1, tr.openness ?? 0.5));
+      if (tr.kind === "blinds") {
+        const drop = h * (1 - open * 0.85);
+        const sw = Math.max(0.025, tr.slat_width_m || 0.05);
+        const count = Math.max(2, Math.floor(drop / sw));
+        const headrail = new THREE.Mesh(new THREE.BoxGeometry(op.width, 0.045, 0.04), trMat);
+        headrail.position.set(0, inY * 0.01, op.top - 0.02);
+        g.add(headrail);
+        for (let i = 0; i < count; i++) {
+          const slat = new THREE.Mesh(new THREE.BoxGeometry(op.width - 0.02, sw * 0.85, 0.005), trMat);
+          slat.position.set(0, inY * 0.01, op.top - 0.05 - i * sw);
+          slat.rotation.x = 0.25 + open * 0.9;
+          slat.castShadow = true;
+          g.add(slat);
+        }
+      } else if (tr.kind === "curtains") {
+        // Pleated wavy backlit translucent sheer curtain panels (matches Cycles blender_render.py)
+        const p = LIGHT_PRESETS[this.lighting.preset] || LIGHT_PRESETS.day;
+        const cMat = new THREE.MeshStandardMaterial({
+          color: tr.color || "#f2f3f5",
+          emissive: new THREE.Color(0xeef3fa),
+          emissiveIntensity: p.curtainGlow ?? 0.62,
+          roughness: 0.90,
+          metalness: 0.0,
+          side: THREE.DoubleSide,
+        });
+        this.curtainMats.push(cMat);
+        const spanW = op.width * 1.04;
+        const closedSheer = open < 0.20;
+        const zBot = closedSheer ? (op.bottom - 0.02) : 0.02;
+        const zTop = op.top + 0.04;
+        const nU = 64, nV = 6;
+        const halfGap = closedSheer ? 0.010 : (spanW * 0.5 * open * 0.72);
+        const panels = [[-spanW / 2, -halfGap], [halfGap, spanW / 2]];
+        for (const [u0, u1] of panels) {
+          if (u1 - u0 < 0.08) continue;
+          const pos = [];
+          const idx = [];
+          for (let iv = 0; iv <= nV; iv++) {
+            const zv = zBot + (zTop - zBot) * (iv / nV);
+            for (let iu = 0; iu <= nU; iu++) {
+              const t = iu / nU;
+              const x = u0 + (u1 - u0) * t;
+              const pleat = 0.024 * Math.sin(t * Math.PI * 22.0) + 0.006 * Math.sin(t * Math.PI * 6.0);
+              const y = inY * (0.060 + pleat);
+              pos.push(x, y, zv);
+            }
+          }
+          for (let iv = 0; iv < nV; iv++) {
+            for (let iu = 0; iu < nU; iu++) {
+              const a = iv * (nU + 1) + iu;
+              // Orient front-face normals inward toward the room (inY) so WebGLPathTracer emits from front faces
+              if (inY > 0) idx.push(a, a + nU + 2, a + 1, a, a + nU + 1, a + nU + 2);
+              else idx.push(a, a + 1, a + nU + 2, a, a + nU + 2, a + nU + 1);
+            }
+          }
+          const geo = new THREE.BufferGeometry();
+          geo.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+          geo.setIndex(idx);
+          geo.computeVertexNormals();
+          const mesh = new THREE.Mesh(geo, cMat);
+          mesh.receiveShadow = true;
+          g.add(mesh);
+        }
+      } else if (tr.kind === "roman_shade") {
+        const drop = Math.max(0.18, h * (1 - open * 0.8));
+        const shade = new THREE.Mesh(new THREE.BoxGeometry(op.width, 0.03, drop), trMat);
+        shade.position.set(0, inY * 0.015, op.top - drop / 2);
+        shade.castShadow = true;
+        g.add(shade);
+      }
+    }
+    this.roomGroup.add(g);
   }
 
   _fitOrtho() {
@@ -293,24 +843,35 @@ export class Viewport {
     this.ortho.updateProjectionMatrix();
   }
 
-  /** A material for a floor, wall or ceiling finish: { color, texture, size_m } (texture in meters). */
+  /** A PBR material for a floor, wall or ceiling finish: { kind, color, texture, size_m, direction_deg, module_m }. */
   _surface(surf, fallback, extra = {}) {
-    const opts = { color: surf?.color || fallback, roughness: 0.92, ...extra };
-    if (surf?.texture && this.sceneId) {
+    const { isWall = false, ...matExtra } = extra;
+    let extMap = null;
+    if (surf?.texture && this.sceneId && surf.kind !== "slats") {
       this._textures = this._textures || new Map();
-      const key = `${this.sceneId}/${surf.texture}@${surf.size_m || 1}`;
+      // floor_room_*.jpg draws planks vertically along V; direction_deg=90 means along world +Y (rot=0)
+      const rot = isWall ? (surf.direction_deg === 0 ? 90 : 0) : ((surf.direction_deg || 0) - 90);
+      const key = `${this.sceneId}/${surf.texture}@${surf.size_m || 1}@${rot}`;
       if (!this._textures.has(key)) {
-        const t = new THREE.TextureLoader().load(this.fileUrl(this.sceneId, surf.texture));
-        t.wrapS = t.wrapT = THREE.RepeatWrapping;
-        t.colorSpace = THREE.SRGBColorSpace;
-        t.anisotropy = 8;
-        t.repeat.set(1 / (surf.size_m || 1), 1 / (surf.size_m || 1));
-        this._textures.set(key, t);
+        const p = new Promise((resolve) => {
+          const t = new THREE.TextureLoader().load(this.fileUrl(this.sceneId, surf.texture), () => resolve(), undefined, () => resolve());
+          t.wrapS = t.wrapT = THREE.RepeatWrapping;
+          t.colorSpace = THREE.SRGBColorSpace;
+          t.anisotropy = 8;
+          t.repeat.set(1 / (surf.size_m || 1), 1 / (surf.size_m || 1));
+          if (rot) t.rotation = (rot * Math.PI) / 180;
+          this._textures.set(key, t);
+        });
+        this._pendingAssets.push(p);
       }
-      opts.map = this._textures.get(key);
-      opts.color = 0xffffff; // the texture carries the color
+      extMap = this._textures.get(key);
     }
-    return new THREE.MeshStandardMaterial(opts);
+    const props = pbrProps(surf, fallback, extMap);
+    if (!isWall && (surf?.kind === "wood" || surf?.kind === "tile")) {
+      return new THREE.MeshPhysicalMaterial({ ...props, ...matExtra });
+    }
+    const { clearcoat, clearcoatRoughness, ...stdProps } = props;
+    return new THREE.MeshStandardMaterial({ ...stdProps, ...matExtra });
   }
 
   _label(text, cls) {
@@ -326,7 +887,9 @@ export class Viewport {
     list.forEach((o, i) => {
       seen.add(o.id);
       let rec = this.objects.get(o.id);
-      const key = JSON.stringify([o.asset, o.asset_kind, o.dims, o.asset_transform, o.color]);
+      const lt = o.effective_light;
+      const key = JSON.stringify([o.asset, o.asset_kind, o.dims, o.asset_transform, o.color,
+        lt ? [lt.mount, lt.aim, lt.kind, lt.beam_deg, lt.offset_z, lt.shade_color] : null]);
       if (rec && rec.key !== key) { this._dispose(rec); rec = null; }
       if (!rec) rec = this._build(o, i, key);
       rec.data = o;
@@ -338,7 +901,9 @@ export class Viewport {
         + (o.locked ? `<span class="lockbadge">locked</span>` : "");
     });
     for (const [id, rec] of this.objects) if (!seen.has(id)) { this._dispose(rec); this.objects.delete(id); }
+    this._syncLampLights();
     this._restyle();
+    if (this.renderMode === "pathtrace") this._markPathTracerDirty();
   }
 
   _dispose(rec) {
@@ -359,34 +924,235 @@ export class Viewport {
     geo.translate(0, 0, o.dims.h / 2);
     const isBox = o.asset_kind === "box" || !o.asset;
     const color = new THREE.Color(o.color || PALETTE[i % PALETTE.length]);
+    const isParamLight = isBox && !!o.effective_light;
     const box = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({
-      color, roughness: 0.8, transparent: true, opacity: isBox ? (o.category === "rug" ? 0.6 : 0.92) : 0.0, depthWrite: isBox,
+      color, roughness: 0.8, transparent: true, opacity: (isBox && !isParamLight) ? (o.category === "rug" ? 0.6 : 0.92) : 0.0, depthWrite: isBox && !isParamLight,
     }));
+    box.castShadow = isBox && !isParamLight && o.category !== "rug";
+    box.receiveShadow = isBox && !isParamLight;
+    box.visible = isBox && !isParamLight; // keep hidden for GLB/splat/parametric-light objects so GTAOPass doesn't occlude invisible hit-boxes!
     box.userData.id = o.id;
-    const edges = new THREE.LineSegments(new THREE.EdgesGeometry(geo), new THREE.LineBasicMaterial({ color: 0x222222, transparent: true, opacity: isBox ? 0.6 : 0.0 }));
+    const edges = new THREE.LineSegments(new THREE.EdgesGeometry(geo), new THREE.LineBasicMaterial({ color: 0x222222, transparent: true, opacity: (isBox && !isParamLight) ? 0.6 : 0.0 }));
+    edges.visible = isBox && !isParamLight;
     // front marker: a thin bar on the +y face
     const front = new THREE.Mesh(new THREE.BoxGeometry(o.dims.w * 0.6, 0.02, 0.02), new THREE.MeshBasicMaterial({ color: 0x111111 }));
     front.position.set(0, o.dims.d / 2, 0.012);
+    front.userData.planOnly = true;
     body.add(box, edges, front);
     if (o.asset_kind === "splat" && o.asset) {
-      body.add(new SplatMesh({ url: this.fileUrl(this.sceneId, o.asset) }));
+      const sm = new SplatMesh({ url: this.fileUrl(this.sceneId, o.asset) });
+      if (sm.initialized) this._pendingAssets.push(sm.initialized);
+      body.add(sm);
     } else if (o.asset_kind === "mesh" && o.asset) {
-      this.gltf.load(this.fileUrl(this.sceneId, o.asset), (g) => {
-        const holder = new THREE.Group();
-        if (o.asset_transform) {
-          const m = new THREE.Matrix4();
-          m.set(...o.asset_transform.flat()); // row-major
-          holder.applyMatrix4(m);
-        }
-        holder.add(g.scene);
-        body.add(holder);
+      const p = new Promise((resolve) => {
+        this.gltf.load(this.fileUrl(this.sceneId, o.asset), (g) => {
+          const holder = new THREE.Group();
+          if (o.asset_transform) {
+            const m = new THREE.Matrix4();
+            m.set(...o.asset_transform.flat()); // row-major
+            holder.applyMatrix4(m);
+          }
+          const cat = (o.category || "").toLowerCase();
+          const nonMetal = ["sofa", "bed", "chair", "desk", "storage", "decor", "table", "rug", "furniture"].includes(cat);
+          g.scene.traverse((n) => {
+            if (n.isMesh) {
+              n.castShadow = o.category !== "rug";
+              n.receiveShadow = true;
+              const mats = Array.isArray(n.material) ? n.material : (n.material ? [n.material] : []);
+              for (const m of mats) {
+                if (nonMetal && !m.metalnessMap && (m.metalness ?? 0) > 0.35) {
+                  m.metalness = 0.04;
+                  m.roughness = Math.max(m.roughness ?? 0.72, cat === "decor" ? 0.40 : 0.68);
+                }
+                if ((cat === "sofa" || cat === "bed") && m.color) {
+                  m.color.multiplyScalar(0.76);
+                  m.roughness = Math.max(m.roughness ?? 0.9, 0.92);
+                }
+                m.needsUpdate = true;
+              }
+            }
+          });
+          holder.add(g.scene);
+          body.add(holder);
+          resolve();
+        }, undefined, () => resolve());
       });
+      this._pendingAssets.push(p);
+    }
+    const lights = [];
+    const emissiveMats = [];
+    let lampLight = null, lampBulb = null;
+    if (o.effective_light) {
+      const lt = o.effective_light;
+      const cat = (o.category || "").toLowerCase();
+      const mount = lt.mount || (o.support === "ceiling" ? "ceiling" : o.support?.startsWith("wall:") ? "wall" : "floor");
+      const aim = lt.aim || (mount === "ceiling" ? "down" : mount === "wall" ? "up_down" : "omni");
+      const col = kelvinToColor(lt.color_temp_k ?? 2700);
+      const w = o.dims.w, d = o.dims.d, h = o.dims.h;
+      const rMax = Math.min(w, d) / 2;
+
+      // 1. Sleek parametric PBR fixture mesh when no GLB/splat asset is attached
+      if (isParamLight) {
+        const metalMat = new THREE.MeshStandardMaterial({ color: mount === "ceiling" && cat === "recessed_light" ? 0xf0eee8 : 0x2b2927, roughness: 0.35, metalness: 0.65 });
+        const brassMat = new THREE.MeshStandardMaterial({ color: 0xb69358, roughness: 0.32, metalness: 0.78 });
+        const shadeMat = new THREE.MeshStandardMaterial({
+          color: lt.shade_color || "#f5ecd8",
+          emissive: col.clone(),
+          emissiveIntensity: 1.2,
+          roughness: 0.78,
+          metalness: 0.0,
+          side: THREE.DoubleSide,
+        });
+        emissiveMats.push(shadeMat);
+
+        if (mount === "ceiling" && (cat === "recessed_light" || cat === "ceiling_light" || h <= 0.18)) {
+          // Flush-mount drum or recessed ceiling downlight trim + glowing frosted diffuser
+          const rim = new THREE.Mesh(new THREE.CylinderGeometry(rMax, rMax, Math.max(0.02, h * 0.7), 24), metalMat);
+          rim.rotation.x = Math.PI / 2;
+          rim.position.z = h - Math.max(0.02, h * 0.7) / 2;
+          const diff = new THREE.Mesh(new THREE.CylinderGeometry(rMax * 0.86, rMax * 0.86, Math.max(0.015, h * 0.5), 24), shadeMat);
+          diff.rotation.x = Math.PI / 2;
+          diff.position.z = Math.max(0.01, h * 0.25);
+          body.add(rim, diff);
+        } else if (mount === "ceiling") {
+          // Hanging pendant: canopy + downrod + warm dome/drum shade
+          const canopy = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.06, 0.025, 16), metalMat);
+          canopy.rotation.x = Math.PI / 2;
+          canopy.position.z = h - 0.012;
+          const shadeH = Math.min(0.28, h * 0.45);
+          const rodH = Math.max(0.05, h - shadeH - 0.02);
+          const rod = new THREE.Mesh(new THREE.CylinderGeometry(0.008, 0.008, rodH, 10), metalMat);
+          rod.rotation.x = Math.PI / 2;
+          rod.position.z = shadeH + rodH / 2;
+          const shade = new THREE.Mesh(new THREE.CylinderGeometry(rMax * 0.75, rMax, shadeH, 24, 1, true), shadeMat);
+          shade.rotation.x = Math.PI / 2;
+          shade.position.z = shadeH / 2;
+          const bulb = new THREE.Mesh(new THREE.SphereGeometry(Math.min(0.04, rMax * 0.3), 12, 12), shadeMat);
+          bulb.position.z = shadeH * 0.45;
+          body.add(canopy, rod, shade, bulb);
+        } else if (mount === "wall") {
+          // Architectural wall sconce: matte backplate + brass stand-off arm + vertical brass tube + glowing top/bottom caps
+          const plate = new THREE.Mesh(new THREE.BoxGeometry(Math.min(0.08, w * 0.72), 0.016, Math.min(0.14, h * 0.44)), metalMat);
+          plate.position.set(0, -d / 2 + 0.008, h / 2);
+          const arm = new THREE.Mesh(new THREE.BoxGeometry(0.028, Math.max(0.04, d * 0.52), 0.028), brassMat);
+          arm.position.set(0, -d * 0.14, h / 2);
+          const tubeR = Math.min(0.042, w * 0.38);
+          const tube = new THREE.Mesh(new THREE.CylinderGeometry(tubeR, tubeR, h * 0.88, 18), brassMat);
+          tube.rotation.x = Math.PI / 2;
+          tube.position.set(0, d * 0.12, h / 2);
+          const capTop = new THREE.Mesh(new THREE.CylinderGeometry(tubeR * 0.92, tubeR * 0.92, 0.035, 16), shadeMat);
+          capTop.rotation.x = Math.PI / 2;
+          capTop.position.set(0, d * 0.12, h * 0.94);
+          const capBot = new THREE.Mesh(new THREE.CylinderGeometry(tubeR * 0.92, tubeR * 0.92, 0.035, 16), shadeMat);
+          capBot.rotation.x = Math.PI / 2;
+          capBot.position.set(0, d * 0.12, h * 0.06);
+          body.add(plate, arm, tube, capTop, capBot);
+        } else if (cat === "floor_lamp" || h > 0.95) {
+          // Floor lamp: weighted circular base + slender stem + glowing linen drum shade
+          const base = new THREE.Mesh(new THREE.CylinderGeometry(rMax * 0.72, rMax * 0.78, 0.028, 24), metalMat);
+          base.rotation.x = Math.PI / 2;
+          base.position.z = 0.014;
+          const shadeH = Math.min(0.36, h * 0.24);
+          const stemH = Math.max(0.2, h - shadeH * 0.7);
+          const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.011, 0.013, stemH, 12), brassMat);
+          stem.rotation.x = Math.PI / 2;
+          stem.position.z = stemH / 2 + 0.02;
+          const shade = new THREE.Mesh(new THREE.CylinderGeometry(rMax * 0.88, rMax, shadeH, 24, 1, true), shadeMat);
+          shade.rotation.x = Math.PI / 2;
+          shade.position.z = h - shadeH / 2;
+          shade.castShadow = false;
+          body.add(base, stem, shade);
+        } else {
+          // Table / desk lamp: ceramic/brass base + warm linen shade
+          const baseH = h * 0.48;
+          const base = new THREE.Mesh(new THREE.CylinderGeometry(rMax * 0.42, rMax * 0.56, baseH, 20), brassMat);
+          base.rotation.x = Math.PI / 2;
+          base.position.z = baseH / 2;
+          const shadeH = h * 0.52;
+          const shade = new THREE.Mesh(new THREE.CylinderGeometry(rMax * 0.78, rMax, shadeH, 22, 1, true), shadeMat);
+          shade.rotation.x = Math.PI / 2;
+          shade.position.z = h - shadeH / 2;
+          body.add(base, shade);
+        }
+      }
+
+      // 2. Physical light emitter(s) matched to fixture mount & aim
+      const bz = lt.offset_z ?? (mount === "ceiling" ? Math.max(0.01, h * 0.15) : mount === "wall" ? h * 0.5 : h * 0.78);
+      const beamRad = Math.min(Math.PI / 2.08, ((lt.beam_deg ?? 110) * Math.PI) / 360);
+
+      if (aim === "down") {
+        const sp = new THREE.SpotLight(col, 0, 9.5, beamRad, 0.72, 1.55);
+        sp.position.set(0, 0, Math.max(-0.02, bz - 0.02));
+        sp.target.position.set(0, 0, -2.5);
+        sp.castShadow = false;
+        sp.shadow.mapSize.set(1024, 1024);
+        sp.shadow.bias = -0.0005;
+        sp.shadow.normalBias = 0.03;
+        body.add(sp, sp.target);
+        lights.push({ light: sp, weight: 1.45, canShadow: true });
+        // Soft local fill right below the diffuser so upper walls & ceiling near fixture catch natural scatter
+        const fill = new THREE.PointLight(col, 0, 5.5, 1.8);
+        fill.position.set(0, 0, Math.max(-0.04, bz - 0.05));
+        body.add(fill);
+        lights.push({ light: fill, weight: 0.28, canShadow: false });
+        lampLight = sp;
+      } else if (aim === "up_down") {
+        // Architectural wall sconce: dual opposing cones grazing up & down the wall!
+        const spUp = new THREE.SpotLight(col, 0, 5.5, beamRad, 0.88, 1.6);
+        spUp.position.set(0, d * 0.15, h * 0.92);
+        spUp.target.position.set(0, d * 0.15 + 0.08, h + 1.8);
+        const spDn = new THREE.SpotLight(col, 0, 5.5, beamRad, 0.88, 1.6);
+        spDn.position.set(0, d * 0.15, h * 0.08);
+        spDn.target.position.set(0, d * 0.15 + 0.08, -1.8);
+        spDn.castShadow = false;
+        const fill = new THREE.PointLight(col, 0, 4.5, 1.8);
+        fill.position.set(0, d * 0.25, h * 0.5);
+        body.add(spUp, spUp.target, spDn, spDn.target, fill);
+        lights.push({ light: spUp, weight: 0.95, canShadow: false }, { light: spDn, weight: 0.95, canShadow: false }, { light: fill, weight: 0.22, canShadow: false });
+        lampLight = spDn;
+      } else if (aim === "up") {
+        const sp = new THREE.SpotLight(col, 0, 7.0, beamRad, 0.82, 1.5);
+        sp.position.set(0, 0, bz);
+        sp.target.position.set(0, 0, bz + 2.2);
+        body.add(sp, sp.target);
+        lights.push({ light: sp, weight: 1.3, canShadow: false });
+        lampLight = sp;
+      } else if (aim === "forward") {
+        const sp = new THREE.SpotLight(col, 0, 7.0, beamRad, 0.78, 1.55);
+        sp.position.set(0, d * 0.2, bz);
+        sp.target.position.set(0, 2.4, bz - 0.7);
+        sp.castShadow = false;
+        sp.shadow.mapSize.set(512, 512);
+        body.add(sp, sp.target);
+        lights.push({ light: sp, weight: 1.35, canShadow: true });
+        lampLight = sp;
+      } else {
+        // Omnidirectional floor / table lamp inside shade
+        const pt = new THREE.PointLight(col, 0, 8.5, 1.55);
+        pt.position.set(0, 0, bz);
+        pt.castShadow = false;
+        pt.shadow.mapSize.set(512, 512);
+        pt.shadow.bias = -0.001;
+        pt.shadow.normalBias = 0.035;
+        body.add(pt);
+        lights.push({ light: pt, weight: 1.0, canShadow: mount === "floor" });
+        lampLight = pt;
+      }
+
+      if (!isParamLight) {
+        lampBulb = new THREE.Mesh(
+          new THREE.SphereGeometry(Math.min(0.042, Math.max(0.02, rMax * 0.22)), 12, 12),
+          new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.65 }),
+        );
+        lampBulb.position.set(0, 0, bz);
+        body.add(lampBulb);
+      }
     }
     const label = this._label("", "obj-label");
     label.position.set(0, 0, o.dims.h + 0.08);
     group.add(label);
     this.objGroup.add(group);
-    const rec = { data: o, group, tip, box, edges, label, key, isBox };
+    const rec = { data: o, group, tip, box, edges, label, lampLight, lampBulb, lights, emissiveMats, key, isBox: isBox && !isParamLight };
     this.objects.set(o.id, rec);
     return rec;
   }
@@ -407,9 +1173,10 @@ export class Viewport {
 
   _restyle(live = new Set()) {
     for (const [id, rec] of this.objects) {
-      const sel = id === this.selected, bad = this.flagged.has(id) || live.has(id);
+      const sel = id === this.selected, bad = this.showLabels && (this.flagged.has(id) || live.has(id));
       rec.edges.material.color.set(bad ? 0xd62828 : sel ? 0x1f6feb : 0x222222);
       rec.edges.material.opacity = sel || bad ? 1 : rec.isBox ? 0.6 : 0.0;
+      rec.edges.visible = sel || bad || rec.isBox;
       rec.label.element.classList.toggle("sel", sel);
       rec.label.element.classList.toggle("bad", bad);
     }
@@ -439,6 +1206,7 @@ export class Viewport {
       this.persp.position.set(this.persp.position.x, this.persp.position.y, Math.max(this.persp.position.z, 2.5));
     }
     this.el.classList.toggle("plan", mode === "plan");
+    if (this.renderMode === "pathtrace" && mode !== "plan") this._markPathTracerDirty();
   }
 
   _insideRoom(v) {
@@ -545,44 +1313,81 @@ export class Viewport {
   startPick(axis) { this.pickMode = { axis }; this.el.classList.add("picking"); }
   cancelPick() { this.pickMode = null; this.splitLine.visible = false; this.el.classList.remove("picking"); }
 
-  _tick() {
-    this.timer.update();
-    const dt = Math.min(this.timer.getDelta(), 0.05);
-    if (this.mode === "walk") {
-      const k = this.walk.keys, sp = 1.4 * dt;
-      const f = new THREE.Vector3(Math.cos(this.walk.yaw), Math.sin(this.walk.yaw), 0);
-      const r = new THREE.Vector3(Math.sin(this.walk.yaw), -Math.cos(this.walk.yaw), 0);
-      const next = this.walkPos.clone();
-      if (k.has("KeyW") || k.has("ArrowUp")) next.addScaledVector(f, sp);
-      if (k.has("KeyS") || k.has("ArrowDown")) next.addScaledVector(f, -sp);
-      if (k.has("KeyD") || k.has("ArrowRight")) next.addScaledVector(r, sp);
-      if (k.has("KeyA") || k.has("ArrowLeft")) next.addScaledVector(r, -sp);
-      if (!this.room || this._insideRoom(next)) this.walkPos.copy(next);
-      this.persp.position.copy(this.walkPos);
-      const look = new THREE.Vector3(Math.cos(this.walk.yaw) * Math.cos(this.walk.pitch), Math.sin(this.walk.yaw) * Math.cos(this.walk.pitch), Math.sin(this.walk.pitch));
-      this.persp.lookAt(this.walkPos.clone().add(look));
-    } else if (this.mode === "orbit") {
-      this.controls.update();
+  _syncVisibilityForMode() {
+    for (const rec of this.objects.values()) {
+      rec.label.visible = this.showLabels;
+      rec.group.traverse((o) => { if (o.userData.planOnly) o.visible = this.mode === "plan"; });
     }
-    for (const rec of this.objects.values()) rec.label.visible = true;
     this.roomGroup.traverse((o) => {
-      if (o.userData.planOnly) o.visible = this.mode === "plan";
+      if (o.userData.planOnly) o.visible = this.mode === "plan" && this.showLabels;
       else if (o.userData.walkOnly) o.visible = this.mode === "walk";
       else if (o.userData.notPlan) o.visible = this.mode !== "plan";
-      else if (o.userData.notWalk) o.visible = this.mode !== "walk";
+      else if (o.userData.notWalk) o.visible = this.mode !== "walk" && this.showLabels;
     });
-    // dollhouse: from outside, walls between you and the rooms fade so you can see in
     const cam = this.camera.position;
+    const useSplat = this.shellMode === "splat" && !!this.room?.splat;
+    if (this.spark) this.spark.visible = useSplat;
     for (const { box, out, c } of this.wallCuts || []) {
       box.visible = this.mode === "orbit" && out[0] * (cam.x - c[0]) + out[1] * (cam.y - c[1]) > 0;
     }
     for (const m of this.wallMeshes || []) {
       const { out, c, mats } = m.userData.wall;
       const near = this.mode === "orbit" && out[0] * (cam.x - c[0]) + out[1] * (cam.y - c[1]) > 0;
-      const want = near || this.room?.splat ? mats.faded : mats.solid;
+      const want = near || useSplat ? mats.faded : mats.solid;
       if (m.material !== want) m.material = want;
     }
-    this.renderer.render(this.scene, this.camera);
+    return useSplat;
+  }
+
+  _tick() {
+    this.timer.update();
+    const dt = Math.min(this.timer.getDelta(), 0.05);
+    let walkMoved = false;
+    if (this.mode === "walk" && !this.fixedCamera) {
+      const k = this.walk.keys, sp = 1.4 * dt;
+      const f = new THREE.Vector3(Math.cos(this.walk.yaw), Math.sin(this.walk.yaw), 0);
+      const r = new THREE.Vector3(Math.sin(this.walk.yaw), -Math.cos(this.walk.yaw), 0);
+      const next = this.walkPos.clone();
+      if (k.has("KeyW") || k.has("ArrowUp")) { next.addScaledVector(f, sp); walkMoved = true; }
+      if (k.has("KeyS") || k.has("ArrowDown")) { next.addScaledVector(f, -sp); walkMoved = true; }
+      if (k.has("KeyD") || k.has("ArrowRight")) { next.addScaledVector(r, sp); walkMoved = true; }
+      if (k.has("KeyA") || k.has("ArrowLeft")) { next.addScaledVector(r, -sp); walkMoved = true; }
+      if (!this.room || this._insideRoom(next)) this.walkPos.copy(next);
+      this.persp.position.copy(this.walkPos);
+      const look = new THREE.Vector3(Math.cos(this.walk.yaw) * Math.cos(this.walk.pitch), Math.sin(this.walk.yaw) * Math.cos(this.walk.pitch), Math.sin(this.walk.pitch));
+      this.persp.lookAt(this.walkPos.clone().add(look));
+      if (walkMoved && this.renderMode === "pathtrace" && this.pathTracer && this._ptReady) {
+        this.pathTracer.updateCamera();
+      }
+    } else if (this.mode === "orbit" && !this.fixedCamera) {
+      this.controls.update();
+    }
+    const useSplat = this._syncVisibilityForMode();
+    if (this.renderMode === "pathtrace" && this.pathTracer && this._ptReady && this.camera === this.persp && !useSplat && !this.drag) {
+      const spp = Math.floor(this.pathTracer.samples);
+      if (spp < this._ptMaxSamples) {
+        this.pathTracer.renderSample();
+        const nextSpp = Math.floor(this.pathTracer.samples);
+        if (nextSpp !== this._ptLastReported) {
+          this._ptLastReported = nextSpp;
+          this.onPathTraceStatus?.({
+            active: true,
+            building: false,
+            samples: nextSpp,
+            maxSamples: this._ptMaxSamples,
+            done: nextSpp >= this._ptMaxSamples,
+          });
+        }
+      }
+    } else if (this.composer && this.camera === this.persp && !useSplat) {
+      this.renderer.resetState();
+      this.renderPass.camera = this.camera;
+      if (this.gtaoPass) this.gtaoPass.camera = this.camera;
+      this.composer.render();
+      this.renderer.resetState();
+    } else {
+      this.renderer.render(this.scene, this.camera);
+    }
     this.labels.render(this.scene, this.camera);
   }
 
@@ -595,8 +1400,10 @@ export class Viewport {
 
   _pick(e) {
     this._ray(e);
-    const boxes = [...this.objects.values()].map((r) => r.box);
-    const hits = this.raycaster.intersectObjects(boxes, false);
+    const recs = [...this.objects.values()];
+    for (const r of recs) r.box.visible = true;
+    const hits = this.raycaster.intersectObjects(recs.map((r) => r.box), false);
+    for (const r of recs) r.box.visible = r.isBox;
     // prefer things that are not rugs when stacked
     hits.sort((a, b) => (this.objects.get(a.object.userData.id).data.category === "rug") - (this.objects.get(b.object.userData.id).data.category === "rug") || a.distance - b.distance);
     return hits[0]?.object.userData.id ?? null;
@@ -676,6 +1483,7 @@ export class Viewport {
     if (d.moved) {
       const rec = this.objects.get(d.id);
       this.onMoveEnd(d.id, { x: rec.data.pose.x, y: rec.data.pose.y });
+      if (this.renderMode === "pathtrace") this._markPathTracerDirty();
     }
   }
 

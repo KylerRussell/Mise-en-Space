@@ -18,7 +18,23 @@ from typing import Callable, Literal
 from pydantic import BaseModel, Field
 
 from . import checks, placement, spaces
-from .models import MAIN, LibraryAsset, Pose, Room, Scene, SceneObject, Surface, Variant, apply_finish, finish_of, now_iso
+from .models import (
+    MAIN,
+    Dims,
+    LibraryAsset,
+    LightingState,
+    LightSpec,
+    Pose,
+    Room,
+    Scene,
+    SceneObject,
+    Surface,
+    Variant,
+    WindowTreatment,
+    apply_finish,
+    finish_of,
+    now_iso,
+)
 
 Actor = Literal["user", "agent", "pipeline"]
 
@@ -33,7 +49,7 @@ class Op(BaseModel):
     actor: Actor = "user"
     variant: str = MAIN
     kind: Literal["move", "add", "hide", "show", "delete", "update", "create_variant", "delete_variant", "library_add", "promote", "room",
-                  "finish"]
+                  "finish", "lighting", "treatment"]
     object_id: str | None = None
     before: dict | None = None
     after: dict | None = None
@@ -44,11 +60,15 @@ class Op(BaseModel):
 class Change(BaseModel):
     """One entry in a diff between two layouts."""
 
-    kind: Literal["move", "add", "remove", "restore", "finish"]
-    object_id: str  # for a finish: finish:<space id>:<part>
+    kind: Literal["move", "add", "remove", "restore", "finish", "lighting", "treatment"]
+    object_id: str  # for a finish: finish:<space id>:<part>; lighting: lighting; treatment: treatment:<opening id>
     name: str
     finish_before: Surface | None = None
     finish_after: Surface | None = None
+    lighting_before: LightingState | None = None
+    lighting_after: LightingState | None = None
+    treatment_before: WindowTreatment | None = None
+    treatment_after: WindowTreatment | None = None
     before: Pose | None = None
     after: Pose | None = None
     distance_m: float | None = None
@@ -154,6 +174,17 @@ class SceneStore:
     # ---- low-level state access ------------------------------------------------
     def _get_state(self, scene: Scene, variant: str, object_id: str) -> dict | None:
         """Snapshot of an object's per-variant state (None = not present)."""
+        if object_id == "lighting":
+            lt = scene.room.lighting if variant == MAIN else scene.variant(variant).lighting
+            return {"lighting": lt.model_dump()} if lt is not None else None
+        if object_id.startswith("treatment:"):
+            oid = object_id.split(":", 1)[1]
+            if variant == MAIN:
+                op = next((o for o in scene.room.openings if o.id == oid), None)
+                tr = op.treatment if op else None
+            else:
+                tr = scene.variant(variant).treatments.get(oid)
+            return {"treatment": tr.model_dump()} if tr is not None else None
         if object_id.startswith("finish:"):
             _, sp_id, part = object_id.split(":", 2)
             if variant == MAIN:
@@ -183,10 +214,33 @@ class SceneStore:
             "added": added.model_dump() if added else None,
             "pose": v.poses[object_id].model_dump() if object_id in v.poses else None,
             "support": v.supports.get(object_id),
+            "light": v.lights[object_id].model_dump() if object_id in v.lights else None,
             "hidden": object_id in v.hidden,
         }
 
     def _set_state(self, scene: Scene, variant: str, object_id: str, state: dict | None) -> None:
+        if object_id == "lighting":
+            lt = LightingState.model_validate(state["lighting"]) if state and state.get("lighting") else None
+            if variant == MAIN:
+                scene.room.lighting = lt or LightingState()
+            else:
+                scene.variant(variant).lighting = lt
+            return
+        if object_id.startswith("treatment:"):
+            oid = object_id.split(":", 1)[1]
+            tr = WindowTreatment.model_validate(state["treatment"]) if state and state.get("treatment") else None
+            if variant == MAIN:
+                for i, op in enumerate(scene.room.openings):
+                    if op.id == oid:
+                        scene.room.openings[i] = op.model_copy(update={"treatment": tr})
+                        break
+            else:
+                trs = scene.variant(variant).treatments
+                if tr is None:
+                    trs.pop(oid, None)
+                else:
+                    trs[oid] = tr
+            return
         if object_id.startswith("finish:"):
             _, sp_id, part = object_id.split(":", 2)
             sf = Surface.model_validate(state["surface"]) if state else None
@@ -220,6 +274,7 @@ class SceneStore:
         v.added = [o for o in v.added if o.id != object_id]
         v.poses.pop(object_id, None)
         v.supports.pop(object_id, None)
+        v.lights.pop(object_id, None)
         v.hidden = [h for h in v.hidden if h != object_id]
         if state is None:
             return
@@ -229,6 +284,8 @@ class SceneStore:
             v.poses[object_id] = Pose.model_validate(state["pose"])
         if state.get("support"):
             v.supports[object_id] = state["support"]
+        if state.get("light"):
+            v.lights[object_id] = LightSpec.model_validate(state["light"])
         if state.get("hidden"):
             v.hidden.append(object_id)
 
@@ -251,6 +308,7 @@ class SceneStore:
                 raise PermissionError_(f"{obj.name} ({obj.id}) is locked; the AI may not move it")
             before_checks = checks.check_layout(scene, variant)
             before = self._get_state(scene, variant, object_id)
+            old_support, old_z = obj.support, obj.pose.z
             if x is not None:
                 obj.pose.x = x
             if y is not None:
@@ -273,6 +331,11 @@ class SceneStore:
             objs[object_id] = obj
             notes = placement.snap(obj, scene.room, objs, scene.rules.snap_yaw_step, scene.rules.snap_wall_distance) if snap \
                 else (placement.apply_support(obj, objs) or [])
+            if obj.support != "floor" and (z is not None or obj.support == old_support):
+                # A height given wins. Slid along the same support, it keeps its height there: the support's top
+                # is its box's top, and a scanned desk's box runs up to the monitors on it, so re-seating would
+                # lift them into the air. Only a new support re-seats it.
+                obj.pose.z = z if z is not None else old_z
             if variant == MAIN:
                 if obj.source == "scanned":
                     obj.moved_from_scan = True
@@ -355,7 +418,7 @@ class SceneStore:
                 obj.id = self.new_object_id(scene, obj.category)
             objs = {o.id: o for o in scene.resolve(variant)}
             notes = placement.snap(obj, scene.room, objs, scene.rules.snap_yaw_step, scene.rules.snap_wall_distance) if snap else []
-            placement.apply_support(obj, objs)
+            placement.apply_support(obj, objs, room=scene.room)
             before_checks = checks.check_layout(scene, variant)
             state = {"object": obj.model_dump()} if variant == MAIN else {"added": obj.model_dump()}
             self._set_state(scene, variant, obj.id, state)
@@ -400,8 +463,9 @@ class SceneStore:
             return {"op_id": op.id, "object_id": object_id, "deleted": True}
 
     def update_object(self, scene_id: str, variant: str, object_id: str, fields: dict, actor: Actor = "user") -> dict:
-        """Change non-pose fields (name, locked, dims...) of an object in main or an added object."""
-        allowed = {"name", "locked", "dims", "category", "color", "warnings", "product", "asset", "asset_kind", "upright_only", "fixture"}
+        """Change non-pose fields (name, locked, dims, surface_height, light...) of an object in main or an added object."""
+        allowed = {"name", "locked", "dims", "category", "color", "warnings", "product", "asset", "asset_kind",
+                   "upright_only", "fixture", "surface_height", "light"}
         bad = set(fields) - allowed
         if bad:
             raise ValueError(f"cannot update fields {sorted(bad)}")
@@ -415,6 +479,25 @@ class SceneStore:
                 raise KeyError(object_id)
             key = "object" if variant == MAIN else "added"
             if not before.get(key):
+                # Allow toggling / dimming / tuning any existing main light inside a redesign variant!
+                if variant != MAIN and set(fields) == {"light"}:
+                    cur = scene.find(variant, object_id)
+                    base_lt = cur.effective_light()
+                    lt_val = fields["light"]
+                    if isinstance(lt_val, dict) and base_lt is not None:
+                        merged = {**base_lt.model_dump(), **lt_val}
+                        new_lt = LightSpec.model_validate(merged)
+                    elif lt_val is None:
+                        new_lt = None
+                    else:
+                        new_lt = LightSpec.model_validate(lt_val)
+                    st = dict(before)
+                    st["light"] = new_lt.model_dump() if new_lt is not None else None
+                    self._set_state(scene, variant, object_id, st)
+                    op = Op(actor=actor, variant=variant, kind="update", object_id=object_id, before=before,
+                            after=self._get_state(scene, variant, object_id), note=f"light {object_id}")
+                    self._commit(scene_id, op)
+                    return {"op_id": op.id, "object": scene.find(variant, object_id).model_dump()}
                 raise PermissionError_("only objects added in this variant can be edited here; edit the main layout instead")
             obj = SceneObject.model_validate({**before[key], **fields})
             st = dict(before)
@@ -506,7 +589,7 @@ class SceneStore:
             elif "module_m" in upd and upd["module_m"] != cur.module_m:
                 new = new.model_copy(update={"texture": None, "size_m": 1.0})
             new = Surface.model_validate(new.model_dump())
-            if not new.texture and new.kind in ("wood", "block", "tile", "carpet"):
+            if not new.texture and new.kind in ("wood", "slats", "block", "tile", "carpet"):
                 try:
                     from ..pipeline.materials import retexture
 
@@ -522,9 +605,53 @@ class SceneStore:
             self._commit(scene_id, op, {"room_splat": splat})
             return {"op_id": op.id, "space": space, "part": part, "surface": new.model_dump(), "room_splat": splat}
 
-    def rebuild_shell(self, scene_id: str, variant: str) -> str | None:
-        """The layout's empty-home splat again from its finishes (scanned homes only: they have the
-        room's light in finishes/shading.npz). About half a second for a flat."""
+    def set_lighting(self, scene_id: str, variant: str, fields: dict, actor: Actor = "user") -> dict:
+        """Change the room's lighting preset/sun/dimmer in one layout (undoable, diffed, promotable)."""
+        with self._lock:
+            self._guard(actor, variant)
+            scene = self.load(scene_id)
+            cur = scene.resolve_room(variant).lighting
+            upd = {k: v for k, v in fields.items() if k in ("preset", "sun_azimuth_deg", "sun_elevation_deg",
+                                                            "ambient_intensity", "lamp_dimmer")}
+            if not upd:
+                raise ValueError("nothing to change: give preset, sun_azimuth_deg, sun_elevation_deg, ambient_intensity or lamp_dimmer")
+            new = LightingState.model_validate({**cur.model_dump(), **upd})
+            before = self._get_state(scene, variant, "lighting")
+            self._set_state(scene, variant, "lighting", {"lighting": new.model_dump()})
+            op = Op(actor=actor, variant=variant, kind="lighting", object_id="lighting", before=before,
+                    after={"lighting": new.model_dump()}, note=f"lighting: {new.preset}")
+            self._commit(scene_id, op, {"lighting": new.model_dump()})
+            return {"op_id": op.id, "lighting": new.model_dump()}
+
+    def set_treatment(self, scene_id: str, variant: str, opening_id: str, fields: dict, actor: Actor = "user") -> dict:
+        """Set blinds/curtains/shades on an opening in one layout (undoable, diffed, promotable)."""
+        with self._lock:
+            self._guard(actor, variant)
+            scene = self.load(scene_id)
+            room = scene.resolve_room(variant)
+            opening = next((o for o in room.openings if o.id == opening_id), None)
+            if opening is None:
+                raise KeyError(f"no opening {opening_id!r}")
+            cur = opening.treatment or WindowTreatment()
+            upd = {k: v for k, v in fields.items() if v is not None and k in ("kind", "color", "material", "openness", "slat_width_m")}
+            if not upd:
+                raise ValueError("nothing to change: give kind, color, material, openness or slat_width_m")
+            new = WindowTreatment.model_validate({**cur.model_dump(), **upd})
+            oid = f"treatment:{opening_id}"
+            before = self._get_state(scene, variant, oid)
+            self._set_state(scene, variant, oid, {"treatment": new.model_dump()})
+            op = Op(actor=actor, variant=variant, kind="treatment", object_id=oid, before=before,
+                    after={"treatment": new.model_dump()}, note=f"{opening_id}: {new.kind}")
+            self._commit(scene_id, op, {"opening_id": opening_id, "treatment": new.model_dump()})
+            return {"op_id": op.id, "opening_id": opening_id, "treatment": new.model_dump()}
+
+    def rebuild_shell(self, scene_id: str, variant: str, force: bool = False) -> str | None:
+        """Rebuild the legacy empty-home splat from finishes only when explicitly opted in
+        (MISE_REBUILD_SHELL=1 or force=True). The PBR mesh editor renders finishes live in 0 ms."""
+        import os
+
+        if not force and os.environ.get("MISE_REBUILD_SHELL", "0") != "1":
+            return None
         scene = self.load(scene_id)
         d = self.scene_dir(scene_id)
         if not (d / "finishes" / "shading.npz").exists() or not scene.room.splat:
@@ -596,7 +723,7 @@ class SceneStore:
         return f"{prefix}_{k}"
 
     # ---- undo / redo -----------------------------------------------------------
-    _UNDOABLE = {"move", "add", "hide", "show", "delete", "update", "promote", "room", "finish"}
+    _UNDOABLE = {"move", "add", "hide", "show", "delete", "update", "promote", "room", "finish", "lighting", "treatment"}
 
     def undo(self, scene_id: str, variant: str = MAIN, actor: Actor = "user") -> Op | None:
         with self._lock:
@@ -701,6 +828,18 @@ class SceneStore:
                 desc = lambda f: "none" if f is None else " ".join(x for x in (f.kind, f.color) if x)  # noqa: E731
                 changes.append(Change(kind="finish", object_id=f"finish:{sp.id}:{part}",
                                       name=f"{sp.name} {part}: {desc(fa)} -> {desc(fb)}", finish_before=fa, finish_after=fb))
+        if ra.lighting.model_dump() != rb.lighting.model_dump():
+            changes.append(Change(kind="lighting", object_id="lighting",
+                                  name=f"lighting: {ra.lighting.preset} -> {rb.lighting.preset}",
+                                  lighting_before=ra.lighting, lighting_after=rb.lighting))
+        ops_a = {o.id: o.treatment for o in ra.openings}
+        for op in rb.openings:
+            ta, tb = ops_a.get(op.id), op.treatment
+            if (ta.model_dump() if ta else None) != (tb.model_dump() if tb else None):
+                ka, kb = (ta.kind if ta else "none"), (tb.kind if tb else "none")
+                changes.append(Change(kind="treatment", object_id=f"treatment:{op.id}",
+                                      name=f"{op.id} treatment: {ka} -> {kb}",
+                                      treatment_before=ta, treatment_after=tb))
         return Diff(a=a, b=b, changes=changes, cost_delta=round(delta, 2), currency=currency)
 
     def promote(self, scene_id: str, variant: str, object_ids: list[str] | None = None, actor: Actor = "user") -> dict:
@@ -717,6 +856,18 @@ class SceneStore:
                 prev = self._get_state(scene, MAIN, c.object_id)
                 if c.kind == "finish":
                     new = {"surface": c.finish_after.model_dump()} if c.finish_after else None
+                    before.append({"id": c.object_id, "state": prev})
+                    after.append({"id": c.object_id, "state": new})
+                    self._set_state(scene, MAIN, c.object_id, new)
+                    continue
+                if c.kind == "lighting":
+                    new = {"lighting": c.lighting_after.model_dump()} if c.lighting_after else None
+                    before.append({"id": c.object_id, "state": prev})
+                    after.append({"id": c.object_id, "state": new})
+                    self._set_state(scene, MAIN, c.object_id, new)
+                    continue
+                if c.kind == "treatment":
+                    new = {"treatment": c.treatment_after.model_dump()} if c.treatment_after else None
                     before.append({"id": c.object_id, "state": prev})
                     after.append({"id": c.object_id, "state": new})
                     self._set_state(scene, MAIN, c.object_id, new)

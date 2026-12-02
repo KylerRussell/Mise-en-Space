@@ -10,7 +10,9 @@
   },
   "dependencies": {
     "@sparkjsdev/spark": "2.4.0",
-    "three": "0.186.0"
+    "three": "0.186.0",
+    "three-gpu-pathtracer": "^0.0.27",
+    "three-mesh-bvh": "^0.9.17"
   },
   "devDependencies": {
     "vite": "7.3.7"

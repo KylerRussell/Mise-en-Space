@@ -102,6 +102,16 @@ class Product(BaseModel):
     in_stock: bool | None = None
 
 
+class WindowTreatment(BaseModel):
+    """Blinds, curtains or shade mounted on an opening (typically a window)."""
+
+    kind: Literal["none", "blinds", "curtains", "roman_shade"] = "none"
+    color: str | None = Field(None, pattern=r"^#[0-9a-fA-F]{6}$", description="treatment color, #rrggbb")
+    material: Literal["wood", "fabric", "metal"] = "wood"
+    openness: float = Field(0.5, ge=0.0, le=1.0, description="0 = closed/drawn, 1 = fully open/raised")
+    slat_width_m: float = Field(0.05, gt=0.0, description="slat width for blinds (meters)")
+
+
 class Opening(BaseModel):
     """A door or window on a wall, described along the wall.
 
@@ -121,6 +131,57 @@ class Opening(BaseModel):
     hinge: Literal["left", "right"] = "left"
     leaf: bool = Field(False, description="a closed door stands in it (an entry or closet door), not an open doorway")
     color: str | None = Field(None, pattern=r"^#[0-9a-fA-F]{6}$", description="the door's or glass's look, #rrggbb")
+    treatment: WindowTreatment | None = Field(None, description="blinds, curtains or shade mounted on this opening")
+
+
+class LightSpec(BaseModel):
+    """Light emitted by a fixture or lamp object (real or proposed)."""
+
+    enabled: bool = True
+    intensity_lm: float = Field(450.0, ge=0.0, description="luminous flux in lumens (table lamp 400-600, floor 650-900, ceiling 900-1600)")
+    color_temp_k: int = Field(2700, ge=1500, le=10000, description="correlated color temperature in Kelvin")
+    kind: Literal["point", "spot", "area"] = "point"
+    mount: Literal["floor", "table", "ceiling", "wall"] | None = Field(
+        None, description="fixture mount type; inferred from support/category when omitted")
+    aim: Literal["omni", "down", "up", "up_down", "forward"] = Field(
+        "omni", description="emission distribution: omni (lamps), down (ceiling/pendant), up_down (architectural sconce), forward (wall/vanity)")
+    beam_deg: float = Field(110.0, ge=15.0, le=180.0, description="full cone angle in degrees for spot fixtures")
+    offset_z: float | None = Field(None, description="bulb/diffuser height inside the object's local frame (m); None = mount default")
+    shade_color: str | None = Field(None, pattern=r"^#[0-9a-fA-F]{6}$", description="optional shade/diffuser tint, #rrggbb")
+
+
+class LightingState(BaseModel):
+    """Room-wide lighting mood (time of day, sun direction, lamp dimming)."""
+
+    preset: Literal["day", "evening", "night", "bright"] = "day"
+    sun_azimuth_deg: float = Field(135.0, description="sun azimuth in degrees CCW from +x")
+    sun_elevation_deg: float = Field(42.0, ge=-10.0, le=90.0, description="sun elevation above horizon in degrees")
+    ambient_intensity: float | None = Field(None, ge=0.0, le=5.0, description="override ambient light; None = preset default")
+    lamp_dimmer: float = Field(1.0, ge=0.0, le=2.0, description="global multiplier on lamp intensities")
+
+
+class ArchFeature(BaseModel):
+    """A non-wall architectural detail: bulkhead, soffit, column, exposed pipe, built-in niche or shelf."""
+
+    id: str
+    name: str = ""
+    kind: Literal["bulkhead", "column", "pipe", "shelf", "niche"] = "bulkhead"
+    x: float
+    y: float
+    z: float = 0.0
+    w: float = Field(gt=0)
+    d: float = Field(gt=0)
+    h: float = Field(gt=0)
+    yaw: float = 0.0
+    color: str | None = Field(None, pattern=r"^#[0-9a-fA-F]{6}$")
+    space: str | None = None
+
+
+LIGHT_CATEGORIES = frozenset({
+    "lamp", "floor_lamp", "table_lamp", "desk_lamp", "lighting",
+    "sconce", "wall_light", "pendant", "chandelier",
+    "ceiling_light", "recessed_light", "track_light",
+})
 
 
 class Wall(BaseModel):
@@ -155,7 +216,7 @@ def polygon_area(pts) -> float:
 HEX_COLOR = r"^#[0-9a-fA-F]{6}$"
 
 
-MATERIALS = ("paint", "wood", "tile", "carpet", "block", "popcorn", "stone", "other")
+MATERIALS = ("paint", "wood", "slats", "tile", "carpet", "block", "popcorn", "stone", "other")
 
 
 class Surface(BaseModel):
@@ -165,8 +226,8 @@ class Surface(BaseModel):
     color: str | None = Field(None, pattern=HEX_COLOR, description="average color, #rrggbb")
     texture: str | None = Field(None, description="image under the scene's folder, e.g. finishes/floor.jpg")
     size_m: float = Field(1.0, gt=0, description="the texture image covers size_m x size_m of surface")
-    kind: Literal["paint", "wood", "tile", "carpet", "block", "popcorn", "stone", "other"] | None = Field(
-        None, description="material: paint (flat color), wood (planks), tile, carpet, block (painted masonry), ...")
+    kind: Literal["paint", "wood", "slats", "tile", "carpet", "block", "popcorn", "stone", "other"] | None = Field(
+        None, description="material: paint (flat color), wood (planks), slats (wood slat wall), tile, carpet, block (painted masonry), ...")
     direction_deg: float | None = Field(
         None, description="planks/rows run this way: degrees CCW from +x on floors, from horizontal on walls")
     module_m: float | None = Field(None, gt=0, description="plank width, tile size or block course height")
@@ -301,6 +362,8 @@ class Room(BaseModel):
     spaces: list[Space] = Field(default_factory=list)
     walls: list[Wall] = Field(default_factory=list)
     openings: list[Opening] = Field(default_factory=list)
+    features: list[ArchFeature] = Field(default_factory=list, description="bulkheads, columns, pipes, built-in shelves")
+    lighting: LightingState = Field(default_factory=LightingState, description="default lighting preset for the room")
     planes: list[dict] = Field(default_factory=list, description="raw fitted planes from Stage 2 (n, d, label)")
 
     @model_validator(mode="after")
@@ -433,6 +496,10 @@ class SceneObject(BaseModel):
     fixture: bool = Field(
         False, description="built in (cabinets, counters, appliances, plumbing, light fixtures): part of the home, "
                            "not furniture. Kept in layout checks; hidden on the blank-slate view; never on a shopping list")
+    surface_height: float | None = Field(
+        None, gt=0, description="usable top surface height (e.g. desktop without monitors on it); None = extent().h")
+    light: LightSpec | None = Field(
+        None, description="light source emitted by this object (lamps, sconces, ceiling lights)")
 
     @property
     def upright_required(self) -> bool:
@@ -443,6 +510,47 @@ class SceneObject(BaseModel):
         if not self.pose.tipped:
             return self.dims
         return tipped_extent(self.dims, self.pose.roll, self.pose.pitch)
+
+    def support_top_height(self) -> float:
+        """Height above the object's base where supported items rest (e.g. desktop rather than monitor top)."""
+        if self.surface_height is not None and not self.pose.tipped:
+            return self.surface_height
+        return self.extent().h
+
+    def effective_light(self) -> LightSpec | None:
+        """Explicit light spec (with mount inferred), or realistic defaults per light fixture category."""
+        cat = self.category.lower().strip()
+        sup = (self.support or "floor").lower()
+
+        def infer_mount() -> Literal["floor", "table", "ceiling", "wall"]:
+            if sup == "ceiling" or cat in ("ceiling_light", "recessed_light", "pendant", "chandelier", "track_light"):
+                return "ceiling"
+            if sup.startswith("wall:") or cat in ("sconce", "wall_light"):
+                return "wall"
+            if cat in ("table_lamp", "desk_lamp") or (sup not in ("floor", "ceiling") and not sup.startswith("wall:")):
+                return "table"
+            return "floor"
+
+        if self.light is not None:
+            if self.light.mount is None:
+                return self.light.model_copy(update={"mount": infer_mount()})
+            return self.light
+
+        if cat not in LIGHT_CATEGORIES:
+            return None
+
+        mnt = infer_mount()
+        if cat == "recessed_light":
+            return LightSpec(intensity_lm=680.0, color_temp_k=3000, kind="spot", mount="ceiling", aim="down", beam_deg=70.0, offset_z=0.02)
+        if cat in ("ceiling_light", "track_light"):
+            return LightSpec(intensity_lm=1100.0, color_temp_k=3000, kind="spot", mount="ceiling", aim="down", beam_deg=115.0, offset_z=0.04)
+        if cat in ("pendant", "chandelier"):
+            return LightSpec(intensity_lm=850.0, color_temp_k=2700, kind="spot", mount="ceiling", aim="down", beam_deg=115.0, offset_z=0.10)
+        if cat in ("sconce", "wall_light") or mnt == "wall":
+            return LightSpec(intensity_lm=380.0, color_temp_k=2700, kind="spot", mount="wall", aim="up_down", beam_deg=85.0, offset_z=round(self.dims.h * 0.5, 3))
+        if cat == "floor_lamp":
+            return LightSpec(intensity_lm=720.0, color_temp_k=2700, kind="point", mount="floor", aim="omni", offset_z=round(self.dims.h * 0.84, 3))
+        return LightSpec(intensity_lm=420.0, color_temp_k=2700, kind="point", mount=mnt, aim="omni", offset_z=round(self.dims.h * 0.72, 3))
 
 
 class LibraryAsset(BaseModel):
@@ -455,6 +563,8 @@ class LibraryAsset(BaseModel):
     asset_kind: Literal["splat", "mesh", "box"] = "box"
     asset_transform: list[list[float]] | None = None
     dims: Dims
+    surface_height: float | None = Field(None, gt=0)
+    light: LightSpec | None = None
     source: Literal["product", "upload", "scanned"] = "product"
     status: Literal["ready", "warning", "fallback_box"] = "ready"
     upright_only: bool | None = None
@@ -478,6 +588,11 @@ class Variant(BaseModel):
     finishes: dict[str, dict[str, Surface]] = Field(
         default_factory=dict, description="finish changes: space id -> part (floor, walls, ceiling, trim, "
         "wall:<wall id>) -> the surface it has in this layout")
+    lighting: LightingState | None = Field(None, description="lighting state override for this variant")
+    lights: dict[str, LightSpec] = Field(
+        default_factory=dict, description="per-object light overrides (e.g. switch off or dim an existing ceiling light in a variant)")
+    treatments: dict[str, WindowTreatment] = Field(
+        default_factory=dict, description="window treatment overrides: opening id -> treatment")
     room_splat: str | None = Field(None, description="this layout's empty-home splat (its finishes), if rebuilt")
 
 
@@ -519,11 +634,11 @@ class Scene(BaseModel):
         raise KeyError(f"no library asset {asset_id!r}")
 
     def resolve_room(self, variant_id: str = MAIN) -> Room:
-        """The room as a layout has it: the main room with the variant's finish changes."""
+        """The room as a layout has it: the main room with the variant's finish, lighting and treatment changes."""
         if variant_id == MAIN:
             return self.room
         v = self.variant(variant_id)
-        if not v.finishes:
+        if not v.finishes and v.lighting is None and not v.treatments:
             return self.room
         room = self.room.model_copy(deep=True)
         for sp_id, parts in v.finishes.items():
@@ -532,6 +647,12 @@ class Scene(BaseModel):
                 continue
             for part in sorted(parts, key=lambda k: k.startswith("wall:")):  # whole walls first, then single walls
                 apply_finish(sp, part, parts[part])
+        if v.lighting is not None:
+            room.lighting = v.lighting.model_copy(deep=True)
+        if v.treatments:
+            for i, op in enumerate(room.openings):
+                if op.id in v.treatments:
+                    room.openings[i] = op.model_copy(update={"treatment": v.treatments[op.id].model_copy(deep=True)})
         return room
 
     def resolve(self, variant_id: str = MAIN, include_hidden: bool = False) -> list[SceneObject]:
@@ -548,6 +669,8 @@ class Scene(BaseModel):
                 o.pose = v.poses[o.id].model_copy()
             if o.id in v.supports:
                 o.support = v.supports[o.id]
+            if o.id in v.lights:
+                o.light = v.lights[o.id].model_copy(deep=True)
             out.append(o)
         return out
 

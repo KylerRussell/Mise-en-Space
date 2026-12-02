@@ -143,6 +143,8 @@ class IdolColab:
     minute each after the VM is up), so the imports that follow find their splats there at once.
     """
 
+    accepts_paths = True  # generate() also reads a local image file (a cleaned copy of a listing photo)
+
     def __init__(self, repo: Path | None = None, gpu: str = "L4,G4,A100,H100", num_gaussians: int = 262144,
                  runner=None, http: httpx.Client | None = None, cache_dir: Path | None = None):
         self.repo = Path(repo) if repo else Path(__file__).resolve().parents[3]

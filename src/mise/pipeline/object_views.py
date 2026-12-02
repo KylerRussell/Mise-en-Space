@@ -100,6 +100,65 @@ def best_view(o, cameras: list[dict], labels: dict[str, np.ndarray], classes: li
     return best
 
 
+def top_views(o, cameras: list[dict], labels: dict[str, np.ndarray], classes: list[str],
+              k: int = 3, min_angle_deg: float = 22.0, margin: float = 0.15, min_frac: float = 0.12) -> list[View]:
+    """Up to ``k`` diverse, high-scoring views of object ``o`` separated by at least ``min_angle_deg``
+    in azimuth (for multi-view 3D reconstruction or VLM label verification)."""
+    import cv2
+
+    kind = _kind_of(o.id)
+    if kind is None:
+        return []
+    ok_cls = np.array([c.strip() in KINDS[kind][0] for c in classes] + [False])
+    X = _corners(o)
+    center = X.mean(0)
+    cands: list[tuple[float, float, View]] = []
+    for cam in cameras:
+        name = cam["name"]
+        if name not in labels:
+            continue
+        w2c, K = np.array(cam["w2c"], float), np.array(cam["K"], float)
+        W, H = cam["size"]
+        Pc = X @ w2c[:3, :3].T + w2c[:3, 3]
+        if (Pc[:, 2] < 0.3).any():
+            continue
+        uv = Pc[:, :2] / Pc[:, 2:] * np.diag(K)[:2] + K[:2, 2]
+        lo, hi = uv.min(0), uv.max(0)
+        if lo[0] < 4 or lo[1] < 4 or hi[0] > W - 4 or hi[1] > H - 4:
+            continue
+        frac = float((hi - lo).max() / min(W, H))
+        if frac < min_frac:
+            continue
+        lab = labels[name]
+        lh, lw = lab.shape
+        hull = cv2.convexHull((uv * [lw / W, lh / H]).astype(np.int32))
+        mask = np.zeros((lh, lw), np.uint8)
+        cv2.fillConvexPoly(mask, hull, 1)
+        inside = lab[mask.astype(bool)]
+        if inside.size < 30:
+            continue
+        seen = float(ok_cls[np.minimum(inside, len(classes))].mean())
+        C = -w2c[:3, :3].T @ w2c[:3, 3]
+        v = center - C
+        elev = math.degrees(math.atan2(-v[2], math.hypot(v[0], v[1])))
+        tilt = 1.0 if -5 <= elev <= 45 else 0.6
+        score = seen ** 2 * min(frac / 0.45, 1.0) * tilt
+        side = min((hi - lo).max() * (1 + 2 * margin), W, H)
+        cx, cy = (lo + hi) / 2
+        x0 = int(np.clip(cx - side / 2, 0, W - side))
+        y0 = int(np.clip(cy - side / 2, 0, H - side))
+        az = math.degrees(math.atan2(v[1], v[0]))
+        cands.append((score, az, View(o.id, name, (x0, y0, x0 + int(side), y0 + int(side)), score, seen, tuple(v.tolist()))))
+    cands.sort(key=lambda r: -r[0])
+    picked: list[tuple[float, View]] = []
+    for _sc, az, view in cands:
+        if all(abs(((az - paz + 180) % 360) - 180) >= min_angle_deg for paz, _ in picked):
+            picked.append((az, view))
+            if len(picked) >= k:
+                break
+    return [v for _, v in picked]
+
+
 def hint_mask(o, cam: dict, labels: dict[str, np.ndarray], classes: list[str], grow_px: int = 3) -> np.ndarray:
     """Where the frame shows this object, at the frame's size (0/255): pixels labelled as its kind
     inside the outline of its box, grown a little. The labels are coarse; Idol's own cut-out is kept

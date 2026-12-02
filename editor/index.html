@@ -11,13 +11,26 @@
       <div class="brand">Mise-en-Space</div>
       <label class="field">Scene <select id="scene-select"></select></label>
       <label class="field">Layout <select id="variant-select"></select></label>
-      <button id="new-variant" title="Copy this layout into a new variant">New variant</button>
+      <button id="new-variant" title="Copy this layout into a new variant">+ Variant</button>
       <div class="spacer"></div>
-      <div class="seg" role="group" aria-label="Built-ins" id="fixtures-seg">
-        <button data-fixtures="0" title="The bare home: walls, floors, doors only">Empty home</button>
-        <button data-fixtures="1" class="on" title="Keep what can't reasonably be moved: cabinets, counters, appliances, plumbing, light fixtures">With built-ins</button>
+      <div class="seg" role="group" aria-label="Lighting" id="light-seg">
+        <button data-light="day" class="on" title="Daylight">Day</button>
+        <button data-light="evening" title="Evening lamp light">Evening</button>
+        <button data-light="night" title="Night lamps only">Night</button>
       </div>
-      <div class="seg" role="group" aria-label="View">
+      <div class="seg" role="group" aria-label="Render" id="render-seg">
+        <button data-render="raster" class="on" title="Fast 60 fps PBR + GTAO">60fps</button>
+        <button data-render="pathtrace" title="Progressive browser GPU path-tracing (multi-bounce global illumination)">Path-Trace</button>
+      </div>
+      <div class="seg" role="group" aria-label="Shell" id="shell-seg">
+        <button data-shell="pbr" class="on" title="Relightable PBR mesh shell">PBR</button>
+        <button data-shell="splat" title="Legacy baked room splat">Splat</button>
+      </div>
+      <div class="seg" role="group" aria-label="Built-ins" id="fixtures-seg">
+        <button data-fixtures="0" title="The bare home: walls, floors, doors only">Bare</button>
+        <button data-fixtures="1" class="on" title="Keep what can't reasonably be moved: cabinets, counters, appliances, plumbing, light fixtures">Built-ins</button>
+      </div>
+      <div class="seg" role="group" aria-label="View" id="view-seg">
         <button data-view="orbit" class="on" title="Orbit (1)">Orbit</button>
         <button data-view="walk" title="Walk at eye height (2)">Walk</button>
         <button data-view="plan" title="Top-down plan (3)">Plan</button>
@@ -58,6 +71,25 @@
         <div class="muted">Changes apply to this layout; in a proposal they show in "Proposal vs main".</div>
       </section>
       <section>
+        <h2>Windows &amp; Treatments</h2>
+        <div id="opening-list" class="stack"></div>
+      </section>
+      <section>
+        <h2>Lighting &amp; Fixtures</h2>
+        <ul id="light-list" class="list"></ul>
+        <label class="check" style="margin:6px 0 4px" title="Tick when adding an existing real built-in fixture; untick for a proposed new lamp">
+          <input type="checkbox" id="add-light-builtin" /> Built-in (existing real fixture)
+        </label>
+        <div class="light-add-grid">
+          <button data-add-light="ceiling_light" title="Add flush-mount overhead ceiling light">+ Ceiling</button>
+          <button data-add-light="recessed_light" title="Add recessed ceiling downlight">+ Recessed</button>
+          <button data-add-light="pendant" title="Add hanging ceiling pendant">+ Pendant</button>
+          <button data-add-light="sconce" title="Add architectural up/down wall sconce">+ Sconce</button>
+          <button data-add-light="floor_lamp" title="Add standing floor lamp">+ Floor</button>
+          <button data-add-light="table_lamp" title="Add table / desk lamp">+ Table</button>
+        </div>
+      </section>
+      <section>
         <h2>Objects</h2>
         <ul id="object-list" class="list"></ul>
       </section>
@@ -73,6 +105,35 @@
         <label class="check" title="Untick for things that work on any side, like a cube shelf stood on its end">
           <input type="checkbox" id="upright-only" /> Upright only
         </label>
+        <details id="sel-edit-details">
+          <summary>Edit details (name, height, light)</summary>
+          <div class="stack">
+            <div class="row">
+              <input id="edit-name" placeholder="Name" />
+              <input id="edit-category" placeholder="category" />
+            </div>
+            <div class="row">
+              <label class="field small">Surface H <input id="edit-surface-h" type="number" step="0.01" min="0.05" placeholder="auto" /></label>
+              <label class="check" style="margin:0"><input type="checkbox" id="edit-fixture" /> Built-in</label>
+            </div>
+            <div class="row" id="edit-light-row">
+              <label class="check" style="margin:0"><input type="checkbox" id="edit-light-on" /> Light on</label>
+              <input id="edit-light-k" type="number" step="100" min="1800" max="6500" placeholder="2700 K" title="Color temp (K)" />
+              <input id="edit-light-lm" type="number" step="50" min="50" max="3000" placeholder="450 lm" title="Lumens" />
+            </div>
+            <div class="row" id="edit-light-beam-row">
+              <select id="edit-light-aim" title="Light throw direction">
+                <option value="omni">Omni</option>
+                <option value="down">Downlight</option>
+                <option value="up_down">Up / Down</option>
+                <option value="up">Uplight</option>
+                <option value="forward">Forward</option>
+              </select>
+              <input id="edit-light-beam" type="number" step="5" min="20" max="165" placeholder="90°" title="Beam angle (deg)" />
+            </div>
+            <button id="edit-save">Save details</button>
+          </div>
+        </details>
         <div class="row">
           <button id="toggle-lock" title="Locked items never move for the AI">Lock</button>
           <button id="delete" class="danger" title="Delete / hide (Del)">Remove</button>
@@ -108,6 +169,7 @@
     </aside>
 
     <main id="viewport">
+      <div id="pt-badge" class="pt-badge" hidden>Path-Tracing · 0 / 128 spp</div>
       <div id="hint" class="hint">Drag to move · Q/E rotate 15° · R 90° · T tip · Del remove · Esc deselect</div>
       <div id="walk-hint" class="hint walk" hidden>Click to look around · WASD to walk · Esc to release</div>
     </main>

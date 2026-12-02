@@ -1,9 +1,12 @@
 # Handoff: where the project stands
 
-Read this first in a new session. The code is on branch `claude/dazzling-cerf-s0haef`, and
+Read this first in a new session. The code is on branch `main`, and
 `README.md` explains how to use it. This file holds what the code doesn't: decisions made with
 the owner, what the first real scan taught us, data that lives outside the repo, and the next
 experiment.
+
+On the owner's machine, also read `data/HANDOFF-LOCAL.md` (local only, not in git): where the
+data, servers, Colab sign-in and current layouts are, and what the owner has said about their taste.
 
 ## Working rules (from the owner)
 
@@ -414,6 +417,35 @@ What it took:
   impression, shown beside the faithful renders.
 - **Removed:** the marker path (ArUco detection, marker sheets, `scale-report`) and the Nerfstudio
   command printer (`stage-commands`). Scale comes from an object of known size in the video.
+
+## Asking instead of assuming; lamps; four fixes (2026-11-30)
+
+- **The first redesign misread its reference photo.** It turned the photo's wood blinds into a
+  walnut slat wall (blinds couldn't be modelled, so it put in a look-alike), dropped the lamps and
+  the evening light that made the mood, and added a dining set because the photo had one. The
+  owner wanted the look, not the rooms' purposes. The redesign skill and the MCP instructions now
+  say: taste is the user's, so ask (no question budget), and list every assumption at the end.
+  Reference photos are read for what each thing is for. Nothing that can't be modelled is swapped
+  for a look-alike.
+- **Photo finish light.** Each job takes `light`; the old fixed "soft natural light from the window"
+  is why every picture was flat daylight. An optional `reference` photo carries its mood, but
+  Qwen-Image-Edit also copies its track lights, blinds, lamps and glass door and moves the camera
+  toward it (run of 2026-11-30, `views/finished3`). The default is the light described in words
+  (`views/finished4`): layout kept, mood close. With lamps in the layout, the model invents fewer
+  fixtures.
+- **Fixes.** (1) `move` re-seated an item on its support's box top. A scanned desk's box runs to
+  the monitors' tops, so sliding the screens lifted them 0.4 m. Same support now keeps its height;
+  an explicit `z` wins. (2) Article answers the importer's honest user agent with HTTP 202 and an
+  empty body; `fetch_listing` returned an empty listing. It now retries once, then raises
+  `ListingUnavailable`. An import with `dims` and `image_urls` goes ahead without price; otherwise
+  it asks. (3) The importer took the first gallery photo (a room shot with the cord). It now tries
+  cut-outs on white first (`products/cutout.py`; listings keep 12 photos, not 4). For lamps the cord
+  is taken out below the shade; the cleaned copy sits at a fixed path beside the Idol cache, so
+  `mise idol-prefetch --category lamp` and the import share it. (4) Walkway messages named whatever
+  crowded the most cells in the whole home (always the bed); they now look within 1.5 m of the door.
+- The backend needs `MISE_IDOL=colab` in its environment for imports to make 3D on Colab.
+- Layouts from this round: `v04efc2` (A + lamps), `vca7c5b` (study + lounge, desk on the slat wall,
+  lit from the side), `ve40448` (study + lounge, desk at the window).
 
 ## Next steps
 

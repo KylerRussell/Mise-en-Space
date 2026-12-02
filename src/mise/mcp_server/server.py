@@ -39,6 +39,14 @@ kitchen) share a floor with no wall; others are behind walls and joined by doors
 brief is about one room, pass `space` to list_objects, render_view, check_layout and
 solve_layout. Spaces are the user's to define; you can't change them.
 
+Taste is the user's. A model's taste is not a person's, so ask whenever a choice changes how
+the room looks or feels (what they like in a reference photo, colors, which product, what to
+keep or drop, how full the room is) instead of guessing; ask as many questions as you need.
+Fit, clearances and physics are yours to settle. When you have to choose without an answer,
+take the conservative option and list it as an assumption when you present. Never stand in a
+look-alike for something you can't model (a reference photo's wood blinds are not a slat wall).
+If the user says to use your judgment, ask less and list your assumptions.
+
 Rules:
 - You can only edit variants. Start with create_variant; the user's own layout ("main")
   is read-only to you. The user promotes your changes from the editor, item by item.
@@ -125,14 +133,19 @@ def build_server(client: httpx.Client | None = None, backend: str | None = None)
                     eye: Annotated[list[float] | None, Field(description="[x, y, z] camera position for view='eye'")] = None,
                     target: Annotated[list[float] | None, Field(description="[x, y, z] look-at point for view='eye'")] = None,
                     space: SpaceId = None,
-                    fixtures: Annotated[bool, Field(description="False shows the blank slate: no built-ins")] = True) -> list:
+                    fixtures: Annotated[bool, Field(description="False shows the blank slate: no built-ins")] = True,
+                    style: Annotated[Literal["box", "3d"], Field(description="'box' for fast schematic layout, '3d' for real PBR finishes, furniture and day/evening lighting")] = "box",
+                    light: Annotated[Literal["day", "evening", "night", "bright"] | None, Field(description="lighting mood override for style='3d'")] = None) -> list:
         """Render a plan, eye-level or object close-up view with numbered labels. Returns the image and a label map.
-        With `space`, the plan zooms to that space and the default eye view stands in its doorway."""
-        params: dict[str, Any] = {"view": view}
+        Use style='3d' to inspect real materials, silhouettes, window treatments and lamp lighting; use style='box' for
+        fast spatial checks. With `space`, the plan zooms to that space and the default eye view stands in its doorway."""
+        params: dict[str, Any] = {"view": view, "style": style}
         if not fixtures:
             params["fixtures"] = "false"
         if space:
             params["space"] = space
+        if light:
+            params["light"] = light
         if object_id:
             params["object_id"] = object_id
         if eye:
@@ -163,16 +176,78 @@ def build_server(client: httpx.Client | None = None, backend: str | None = None)
                        "floor, walls (every wall of the space, block and accent walls included), ceiling, trim "
                        "(baseboards and casings) or wall:<wall id> for one wall (an accent wall)"))] = "walls",
                    color: Annotated[str | None, Field(description="#rrggbb")] = None,
-                   kind: Annotated[Literal["paint", "wood", "tile", "carpet", "block", "popcorn", "stone", "other"] | None,
+                   kind: Annotated[Literal["paint", "wood", "slats", "tile", "carpet", "block", "popcorn", "stone", "other"] | None,
                                    Field(description="a new material; omit to keep it")] = None,
                    direction_deg: Annotated[float | None, Field(description="planks/rows run this way (deg from +x)")] = None,
                    module_m: Annotated[float | None, Field(description="plank width or tile size, m")] = None) -> dict:
         """Repaint walls, change a floor, ceiling or trim in your variant. Fields you omit stay as they are.
-        A new material with a pattern gets one made for it in your color. The variant's empty-home splat is
-        rebuilt (about a second) so the user sees it in the editor."""
+        A new material with a pattern gets one made for it in your color. The editor updates live."""
         return call("POST", f"/api/scenes/{scene}/variants/{variant}/finishes",
                     json={"space": space, "part": part, "color": color, "kind": kind,
                           "direction_deg": direction_deg, "module_m": module_m})
+
+    @mcp.tool()
+    def set_lighting(scene: Scene, variant: Variant,
+                     preset: Literal["day", "evening", "night", "bright"] | None = None,
+                     sun_azimuth_deg: float | None = None,
+                     sun_elevation_deg: float | None = None,
+                     lamp_dimmer: Annotated[float | None, Field(description="0..2 multiplier on lamp brightness")] = None) -> dict:
+        """Set the room's lighting mood (day, evening, night, bright) and lamp brightness in a variant."""
+        body = {k: v for k, v in dict(preset=preset, sun_azimuth_deg=sun_azimuth_deg,
+                                      sun_elevation_deg=sun_elevation_deg, lamp_dimmer=lamp_dimmer).items() if v is not None}
+        return call("POST", f"/api/scenes/{scene}/variants/{variant}/lighting", json=body)
+
+    @mcp.tool()
+    def add_light_fixture(
+        scene: Scene,
+        variant: Variant,
+        kind: Literal["ceiling_light", "recessed_light", "pendant", "sconce", "floor_lamp", "table_lamp"] = "floor_lamp",
+        name: str | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        wall: Annotated[str | None, Field(description="wall id for wall sconces (e.g. room_1.7)")] = None,
+        along: Annotated[float | None, Field(description="distance along the wall (m) for sconces")] = None,
+        height_m: Annotated[float | None, Field(description="mounting height (m) for sconces, default 1.65")] = None,
+        support: Annotated[str | None, Field(description="floor, ceiling, wall:<id>, or object id (e.g. desk/sideboard)")] = None,
+        intensity_lm: float | None = None,
+        color_temp_k: int | None = None,
+        aim: Literal["omni", "down", "up", "up_down", "forward"] | None = None,
+        beam_deg: float | None = None,
+        fixture: Annotated[bool | None, Field(description="True for real built-in fixtures, False for proposed additions")] = None,
+    ) -> dict:
+        """Place a physical light source (ceiling light, recessed downlight, pendant, wall sconce, floor or table lamp) that illuminates the room in real time and in Cycles."""
+        body = {k: v for k, v in dict(
+            kind=kind, name=name, x=x, y=y, wall=wall, along=along, height_m=height_m,
+            support=support, intensity_lm=intensity_lm, color_temp_k=color_temp_k,
+            aim=aim, beam_deg=beam_deg, fixture=fixture,
+        ).items() if v is not None}
+        return call("POST", f"/api/scenes/{scene}/variants/{variant}/lights", json=body)
+
+    @mcp.tool()
+    def set_object_light(
+        scene: Scene,
+        variant: Variant,
+        object_id: str,
+        enabled: bool | None = None,
+        intensity_lm: float | None = None,
+        color_temp_k: int | None = None,
+        aim: Literal["omni", "down", "up", "up_down", "forward"] | None = None,
+        beam_deg: float | None = None,
+    ) -> dict:
+        """Turn on/off, dim, re-Kelvin, or re-aim any real or proposed light fixture (including overriding an existing main ceiling light in a variant)."""
+        lt = {k: v for k, v in dict(enabled=enabled, intensity_lm=intensity_lm, color_temp_k=color_temp_k,
+                                    aim=aim, beam_deg=beam_deg).items() if v is not None}
+        return call("PATCH", f"/api/scenes/{scene}/variants/{variant}/objects/{object_id}", json={"fields": {"light": lt}})
+
+    @mcp.tool()
+    def set_window_treatment(scene: Scene, variant: Variant, opening_id: str,
+                             kind: Literal["none", "blinds", "curtains", "roman_shade"] = "blinds",
+                             color: Annotated[str | None, Field(description="#rrggbb")] = None,
+                             material: Literal["wood", "fabric", "metal"] = "wood",
+                             openness: Annotated[float, Field(description="0 = closed, 1 = open")] = 0.5) -> dict:
+        """Add or update real blinds, curtains or shades on a window opening in a variant (never substitute a slat wall for blinds)."""
+        body = {k: v for k, v in dict(kind=kind, color=color, material=material, openness=openness).items() if v is not None}
+        return call("POST", f"/api/scenes/{scene}/variants/{variant}/openings/{opening_id}/treatment", json=body)
 
     @mcp.tool()
     def create_variant(scene: Scene, name: str, base: Variant = "main", notes: str = "") -> dict:
@@ -234,15 +309,17 @@ def build_server(client: httpx.Client | None = None, backend: str | None = None)
                        dims: Annotated[str | None, Field(description="dimension string if the page lacks one, e.g. '84\"W x 38\"D x 34\"H'")] = None,
                        image_urls: list[str] | None = None,
                        image_type: Literal["real", "synthetic", "auto"] = "auto",
+                       mesh: Annotated[bool, Field(description="prefer relightable PBR .glb mesh (flat GLB for rugs, mesh gen if supported)")] = False,
                        upright_only: Annotated[bool | None, Field(description=(
                            "true if it only works one way up, false if it may stand on any side; "
                            "omit to use the category default (sofas, beds, lamps... are upright-only)"))] = None,
                        wait_seconds: Annotated[int, Field(description="how long to wait for the job (0 = return the job id)")] = 240) -> dict:
         """Turn a product URL into a 3D asset sized to its listed dimensions (async job).
+        Automatically uses an embedded retailer AR .glb if available on the page.
         Returns asset id, dims, anisotropy and warnings. status 'fallback_box' means generation failed the size gate."""
         job = call("POST", f"/api/scenes/{scene}/imports",
                    json={"url": url, "category": category, "name": name, "dims": dims, "image_urls": image_urls,
-                         "image_type": image_type, "upright_only": upright_only})
+                         "image_type": image_type, "mesh": mesh, "upright_only": upright_only})
         deadline = time.time() + max(0, wait_seconds)
         while job["status"] in ("queued", "running") and time.time() < deadline:
             time.sleep(1.0)

@@ -166,3 +166,16 @@ def test_carried_objects_keep_their_height_on_the_support(store):
     store.move(sid, v.id, "nightstand_1", x=1.0, y=0.9, snap=False)
     store.move(sid, v.id, "nightstand_1", x=1.2, y=0.9, snap=False)
     assert math.isclose(store.load(sid).find(v.id, "lamp_1").pose.z, lamp_z)
+
+
+def test_sliding_an_object_along_its_support_keeps_its_height(store):
+    """Moving a thing that rests on a scanned desk keeps it at its height there, not on the desk box's top."""
+    sid = "demo-bedroom"
+    v = store.create_variant(sid, "x")
+    s = store.load(sid)
+    lamp = s.find(v.id, "lamp_1")
+    lower = lamp.pose.z - 0.1  # as on a scanned box taller than the surface the lamp stands on
+    store.move(sid, v.id, "lamp_1", z=lower, snap=False)
+    store.move(sid, v.id, "lamp_1", x=lamp.pose.x + 0.05, snap=False)
+    store.move(sid, v.id, "lamp_1", x=lamp.pose.x + 0.1)  # with snapping, too
+    assert math.isclose(store.load(sid).find(v.id, "lamp_1").pose.z, lower)

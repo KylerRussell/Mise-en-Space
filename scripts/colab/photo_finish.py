@@ -2,7 +2,11 @@
 
     python photo_finish.py --images /content/in/images --out /content/out
 
-images.json: [{"name": "north_vb6b9b9.png", "prompt": "..."}]. The splat render keeps the room, the
+images.json: [{"name": "north_vb6b9b9.png", "prompt": "...", "light": "...", "reference": "ref.jpg"}].
+`prompt` names what the camera sees. `light` is the light the picture should show (time of day, sources,
+warm or cool); without it the model is asked for plain daylight. `reference` (optional) is a photo in the
+same folder whose light, colour grading and mood are carried over, but not its furniture or layout; check
+the results for pieces copied from it. The splat render keeps the room, the
 camera and every object where the layout puts them; the editing model (Qwen-Image-Edit-2509, Apache
 2.0, ungated) is asked to change only the look: real materials, light and lens, not what stands where.
 It can still invent small things (a cushion, a lamp's shade), so its pictures are an impression of the
@@ -25,8 +29,19 @@ BASE = ("Turn this rough 3D scan render into a real interior photograph. Keep th
         "camera position, angle and framing, and every wall, window, door and object at the same place in the image, "
         "at the same size, with the same shape and colour. Only the realism changes: replace the speckled, blurry and "
         "smeared surfaces with real materials (smooth painted walls, real floor boards, fabric, leather, wood grain), "
-        "crisp edges, soft natural light from the window, contact shadows under furniture. Do not add, remove, move or "
-        "duplicate any furniture, and do not add any furniture that is not already in the render. What the render shows: ")
+        "crisp edges, contact shadows under furniture. Do not add, remove, move or duplicate any furniture, and do not "
+        "add any furniture that is not already in the render. ")
+DAYLIGHT = "soft natural daylight from the window"
+REF = ("Picture 1 is the render to turn into a photograph; Picture 2 is a reference photo of a different room. "
+       "Take only the lighting, colour grading and mood from Picture 2. Do not copy its furniture, objects, walls, "
+       "windows or layout: everything in the result comes from Picture 1. ")
+
+
+def prompt_for(job: dict, with_reference: bool) -> str:
+    """The edit prompt for one job: the base rules, the light, then what the camera sees."""
+    light = job.get("light") or DAYLIGHT
+    return ((REF if with_reference else "") + BASE + f"Light: {light}. " + "What the render shows: "
+            + job.get("prompt", ""))
 
 
 def install() -> None:
@@ -50,6 +65,9 @@ def main(argv=None) -> None:
     install()
     import torch
     from diffusers import QwenImageEditPlusPipeline
+    from diffusers.pipelines.qwenimage.pipeline_qwenimage_edit_plus import (
+        calculate_dimensions,
+    )
     from PIL import Image
 
     pipe = QwenImageEditPlusPipeline.from_pretrained(MODEL, torch_dtype=torch.bfloat16)
@@ -64,10 +82,13 @@ def main(argv=None) -> None:
     done = []
     for j in jobs:
         src = Image.open(a.images / j["name"]).convert("RGB")
+        ref = Image.open(a.images / j["reference"]).convert("RGB") if j.get("reference") else None
+        w, h = calculate_dimensions(1024 * 1024, src.width / src.height)  # the render's shape, not the reference's
         for seed in a.seeds:
             t = time.time()
             with torch.inference_mode():
-                img = pipe(image=[src], prompt=BASE + j.get("prompt", ""), negative_prompt=" ",
+                img = pipe(image=[src, ref] if ref else [src], prompt=prompt_for(j, ref is not None),
+                           negative_prompt=" ", width=w, height=h,
                            true_cfg_scale=a.cfg, num_inference_steps=a.steps,
                            generator=torch.Generator("cuda").manual_seed(seed)).images[0]
             img = img.resize(src.size, Image.LANCZOS)

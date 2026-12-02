@@ -76,6 +76,16 @@ def test_doors_link_rooms_for_walkways(apt):
     assert any("bedroom_door" in m for m in msgs)
 
 
+def test_walkway_names_what_crowds_that_door_not_the_busiest_spot_elsewhere(apt):
+    apt.objects.append(SceneObject(id="dresser_1", name="Dresser", category="dresser", dims=Dims(w=1.2, d=0.5, h=0.8),
+                                   pose=Pose(x=3.0, y=3.6)))
+    # a long bench mid-kitchen: more crowded cells than the dresser makes, but nowhere near the bedroom door
+    apt.objects.append(SceneObject(id="bench_9", name="Bench", category="bench", dims=Dims(w=2.6, d=0.4, h=0.45),
+                                   pose=Pose(x=6.6, y=1.6)))
+    msg = next(v.message for v in check_layout(apt) if v.kind == "walkway" and "bedroom_door" in v.message)
+    assert "around Dresser" in msg, msg
+
+
 def test_split_and_merge_spaces_roundtrip(apt):
     r, new = spaces.split_space(apt.room, "living", "y", 2.0, "Dining area", "dining")
     r, _ = spaces.rewall(apt.room, r)

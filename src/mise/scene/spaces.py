@@ -333,3 +333,19 @@ def delete_opening(room: Room, opening_id: str) -> Room:
         raise KeyError(f"no opening {opening_id!r}")
     r.openings = [o for o in r.openings if o.id != opening_id]
     return r
+
+
+def add_feature(room: Room, feature) -> Room:
+    r = room.model_copy(deep=True)
+    if any(f.id == feature.id for f in r.features):
+        raise ValueError(f"feature {feature.id!r} already exists")
+    r.features.append(feature)
+    return r
+
+
+def delete_feature(room: Room, feature_id: str) -> Room:
+    r = room.model_copy(deep=True)
+    if not any(f.id == feature_id for f in r.features):
+        raise KeyError(f"no feature {feature_id!r}")
+    r.features = [f for f in r.features if f.id != feature_id]
+    return r

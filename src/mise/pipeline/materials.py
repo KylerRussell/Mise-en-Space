@@ -586,7 +586,7 @@ def retexture(sf, scene_dir: Path, name: str, seed: int = 0):
 
     import cv2
 
-    if sf.texture or sf.kind not in ("wood", "block", "tile", "carpet"):
+    if sf.texture or sf.kind not in ("wood", "slats", "block", "tile", "carpet"):
         return sf
     rng = np.random.default_rng(seed)
     color = sf.color or "#b0a898"
@@ -597,6 +597,22 @@ def retexture(sf, scene_dir: Path, name: str, seed: int = 0):
         detail = np.repeat((1 + 0.06 * grain / max(grain.std(), 1e-6))[..., None], 3, -1)
         tex, size = fin.plank_texture(detail, color, w, planks=max(6, int(np.ceil(1.2 / w))), px_per_m=256, seed=seed)
         sf = sf.model_copy(update={"module_m": w, "direction_deg": sf.direction_deg if sf.direction_deg is not None else 0.0})
+    elif sf.kind == "slats":
+        w = float(np.clip(sf.module_m or 0.045, 0.02, 0.12))
+        size = max(0.4, round(0.5 / w) * w)
+        m = max(128, int(round(size * 512)))
+        grain = cv2.GaussianBlur(rng.normal(0, 1, (m, m)).astype(np.float32), (0, 0), sigmaX=0.7, sigmaY=14)
+        base = fin.hex_to_bgr(color) * (1 + 0.06 * grain / max(grain.std(), 1e-6))[..., None]
+        # Vertical slats separated by recessed dark felt shadow gaps
+        xs = np.arange(m) / 512.0
+        phase = (xs % w) / w
+        felt = phase < 0.30
+        edge = (phase >= 0.30) & (phase < 0.36)
+        tex = np.clip(base, 0, 255).astype(np.float32)
+        tex[:, felt] = np.array([22.0, 22.0, 24.0])
+        tex[:, edge] *= 0.78
+        tex = np.clip(tex, 0, 255).astype(np.uint8)
+        sf = sf.model_copy(update={"module_m": w})
     elif sf.kind == "block":
         c = sf.module_m or 0.203
         tex, size = fin.block_texture(color, None, block_m=(2 * c, c), px_per_m=256, joint=0.94)

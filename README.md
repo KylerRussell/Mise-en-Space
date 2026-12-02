@@ -100,7 +100,7 @@ The editor shows the empty home with its objects:
 
 ```bash
 MISE_IDOL=colab mise serve                     # product imports make their 3D on Colab
-mise idol-prefetch URL [URL...]                # optional: one Colab run for many products
+mise idol-prefetch URL [URL...] [--category lamp]  # optional: one Colab run for many products
 mise import-product my-home URL --category sofa
 ```
 
@@ -153,9 +153,11 @@ python scripts/colab/run_learned_recon.py photos --finish DIR --gpu G4,H100
 
 The second command renders the splat on a Colab GPU, as the editor draws it. The third
 (`photo_finish.py`, Qwen-Image-Edit-2509) turns those renders into photo-like images. It
-needs a GPU with 70 GB or more. Its prompt should name only what each camera sees: the model
-adds what it is told is in the room. Treat the result as an impression of the layout; the
-splat render is the faithful view.
+needs a GPU with 70 GB or more. Each job in `images.json` is `{name, prompt, light, reference}`:
+`prompt` names only what that camera sees (the model adds what it is told is in the room),
+`light` the light the picture should show (time of day, sources; plain daylight if left out),
+and `reference` an optional photo in the folder whose light and mood are carried over, not its
+furniture. Treat the result as an impression of the layout; the splat render is the faithful view.
 
 ## Scene conventions
 
